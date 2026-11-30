@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { flushFiles } from "./Files";
 import { flushConversationDrafts } from "./Conversations";
+import { Icon } from "./Ide";
 
 type RecoveredProcess = { id: string; workspaceId: string; pid: number; verified: boolean; error?: string };
 
@@ -13,6 +14,7 @@ export default function Lifecycle({ flushView }: { flushView: () => Promise<void
   const [error, setError] = useState("");
   const [recovered, setRecovered] = useState<RecoveredProcess[]>([]);
   const [recoveryError, setRecoveryError] = useState("");
+  const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const pending = useRef(false);
   const saveView = useRef(flushView);
@@ -62,8 +64,13 @@ export default function Lifecycle({ flushView }: { flushView: () => Promise<void
   }
 
   return <>
-    {(recovered.length > 0 || recoveryError) && <section aria-label="Восстановление после сбоя">
-      <h2>Проверка прежних процессов</h2>
+    {!recoveryDismissed && (recovered.length > 0 || recoveryError) && <section aria-label="Восстановление после сбоя">
+      <div className="recovery-heading">
+        <h2>Проверка прежних процессов</h2>
+        <button type="button" className="ide-icon-button" aria-label="Закрыть сообщение" title="Закрыть сообщение" onClick={() => setRecoveryDismissed(true)}>
+          <Icon name="close" />
+        </button>
+      </div>
       <p>Команды не запускались повторно. Прежние процессы не подключаются к новому ядру и не завершаются по сохранённому PID. Проверьте их и завершите оставшуюся работу перед продолжением разговора.</p>
       {recovered.map(process => <p key={process.id}>PID {process.pid}: {process.verified ? "процесс прежнего запуска ещё существует" : "требуется проверка принадлежности процесса или его дочерних процессов"}.
         {process.error && <span role="alert" className="error"> {process.error}</span>}
