@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { usePathPaste } from "./clipboardPaths";
 import type { Context, ConversationData, RunEvent, Session, View, Workspace } from "./types";
 import ConversationRequest from "./ConversationRequest";
 import ConversationTimeline from "./ConversationTimeline";
@@ -127,6 +128,7 @@ export default function Conversation({ session, workspace, changed, deleted, his
   const titleButton = useRef<HTMLButtonElement>(null);
   const returnTitleFocus = useRef(false);
   const composer = useRef<HTMLTextAreaElement>(null);
+  usePathPaste(composer, paths => paths.join("\n"));
   const loaded = data !== null;
   useEffect(() => { if (focused && loaded) composer.current?.focus(); }, [focused, loaded]);
   const writable = !workspace.deleted && !workspace.archived && workspace.operationState === "ready";

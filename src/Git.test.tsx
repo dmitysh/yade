@@ -9,7 +9,10 @@ import type { GitChange, GitCommit, GitStatus } from "./types";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("./CodeEditor", () => ({ Comparison: ({ a, b, hunks, stageHunk, busy }: any) => <div aria-label="Сравнение версий">{a}|{b}{hunks?.hunks.map((_: string, index: number) => <button key={index} disabled={busy} onClick={() => stageHunk(index)}>Включить фрагмент {index + 1} в коммит</button>)}</div> }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); localStorage.clear(); });
-HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+HTMLDialogElement.prototype.showModal = function () {
+  this.setAttribute("open", "");
+  this.querySelector("button")?.focus();
+};
 const target = { workspaceId: "w", repository: "" };
 const change = (path: string, index = " ", worktree = "M"): GitChange => ({ path, index, worktree, conflict: false, originalPath: null });
 const status = (changes: GitChange[] = []): GitStatus => ({ reference: "main", changes, remotes: ["origin"], upstream: "origin/main", ahead: 2, behind: 0, operation: null });
@@ -100,14 +103,32 @@ test("флажок подготавливает только выбранный 
   expect(screen.getByRole("checkbox", { name: "Включить в коммит two" })).toBeTruthy();
 });
 
-test("подготовка фрагмента передаёт показанную версию и убирает устаревший diff", async () => {
-  mockGit({ stage_git_hunk: () => { throw new Error("файл или индекс изменился; обновите diff"); } }); await openGit();
+test("подготовка фрагмента сохраняет сравнение и блокирует устаревшие действия до успешного чтения", async () => {
+  let rejectStage!: (error: Error) => void;
+  let reads = 0;
+  mockGit({
+    stage_git_hunk: () => new Promise((_, reject) => { rejectStage = reject; }),
+    git_versions: () => {
+      if (++reads === 2) throw new Error("не удалось обновить сравнение");
+      return versions;
+    },
+  });
+  await openGit();
   fireEvent.click(screen.getByRole("button", { name: "Неподготовленные one" }));
-  await screen.findByLabelText("Сравнение версий");
-  fireEvent.click(screen.getByRole("button", { name: "Включить фрагмент 2 в коммит" }));
-  await screen.findByText(/обновите diff/);
-  await waitFor(() => expect(screen.getByRole("button", { name: "Включить фрагмент 2 в коммит" })).toBeTruthy());
+  const comparison = await screen.findByLabelText("Сравнение версий");
+  const hunk = screen.getByRole<HTMLButtonElement>("button", { name: "Включить фрагмент 2 в коммит" });
+  fireEvent.click(hunk);
+  expect(hunk.disabled).toBe(true);
+  expect(screen.getByLabelText("Сравнение версий")).toBe(comparison);
+  await waitFor(() => expect(rejectStage).toBeDefined());
+  await act(async () => rejectStage(new Error("файл или индекс изменился")));
+  await screen.findByText(/не удалось обновить сравнение/);
+  expect(hunk.disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Действия сравнения" }).disabled).toBe(true);
   expect(invoke).toHaveBeenCalledWith("stage_git_hunk", { target, expected, hunk: 1 });
+  fireEvent.click(screen.getByRole("button", { name: "Обновить Git" }));
+  await waitFor(() => expect(hunk.disabled).toBe(false));
+  expect(screen.getByLabelText("Сравнение версий")).toBe(comparison);
 });
 
 test("исключение из коммита сохраняет рабочий файл и вызывает снятие подготовки", async () => {
@@ -283,15 +304,46 @@ test("история показывает граф и сведения, филь
   await screen.findByRole("heading", { name: commit.subject });
 });
 
+test("обновление истории сохраняет загруженные страницы и выбранный коммит", async () => {
+  const older = { ...commit, hash: "b".repeat(40), subject: "Предыдущий коммит", parents: [] };
+  let finish!: () => void;
+  let refreshing = false;
+  mockGit({
+    git_history: async args => {
+      if (refreshing && args.options.offset === 0) await new Promise<void>(resolve => { finish = resolve; });
+      return args.options.offset ? { commits: [older], hasMore: false } : { commits: [commit], hasMore: true };
+    },
+    git_commit_details: args => ({ hash: args.reference, message: "", files: [] }),
+  });
+  await openGit();
+  fireEvent.click(screen.getByRole("tab", { name: "История" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Показать ещё 100 коммитов" }));
+  const row = await screen.findByRole("button", { name: /Предыдущий коммит/ });
+  fireEvent.click(row);
+  const heading = await screen.findByRole("heading", { name: older.subject });
+  const list = screen.getByRole("list", { name: "Коммиты" });
+  refreshing = true;
+  fireEvent.click(screen.getByRole("button", { name: "Обновить Git" }));
+  await waitFor(() => expect(finish).toBeDefined());
+  expect(screen.getByRole("list", { name: "Коммиты" })).toBe(list);
+  expect(screen.getByRole("heading", { name: older.subject })).toBe(heading);
+  await act(async () => finish());
+  expect(screen.getByRole("button", { name: /Предыдущий коммит/, current: true })).toBe(row);
+  expect(screen.getByRole("heading", { name: older.subject })).toBe(heading);
+  expect(vi.mocked(invoke).mock.calls.filter(([command, args]) => command === "git_history" && (args as { options: { offset: number } }).options.offset === 1)).toHaveLength(2);
+});
+
 test.each([true, false])("ветка создаётся от текущего коммита, переключение: %s", async checkout => {
   mockGit({ git_action: () => null }); await openGit();
   menu("Действия Git", "Новая ветка…");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.queryByText("HEAD")).toBeNull();
+  const name = dialog.getByRole("textbox", { name: "Название" });
+  expect(document.activeElement).toBe(name);
   const toggle = dialog.getByRole("checkbox", { name: "Переключиться на новую ветку" }) as HTMLInputElement;
   expect(toggle.checked).toBe(true);
   if (!checkout) fireEvent.click(toggle);
-  fireEvent.change(dialog.getByRole("textbox", { name: "Название" }), { target: { value: "feature/current" } }); confirm();
+  fireEvent.change(name, { target: { value: "feature/current" } }); confirm();
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("git_action", { target, action: { kind: "create_branch", start: "HEAD", name: "feature/current", checkout } }));
 });
 
@@ -355,6 +407,24 @@ test("Git дожидается сохранения редакторов пер�
   fireEvent.click(screen.getByRole("checkbox", { name: "Включить в коммит two" }));
   await screen.findByText(/черновик недоступен/);
   expect(vi.mocked(invoke).mock.calls.filter(([c]) => c === "stage_git_files")).toHaveLength(1);
+});
+
+test("показывает этапы коммита с отправкой и сообщает о частичном успехе", async () => {
+  const report = vi.fn();
+  const startOperation = vi.fn(() => report);
+  mockGit({
+    git_status: () => status([change("one", "M", " ")]),
+    commit_git: () => "коммит создан",
+    git_action: () => { throw new Error("отправка отклонена"); },
+  });
+  render(<Git workspaceId="w" open={vi.fn()} startOperation={startOperation} embedded />);
+  fireEvent.change(await screen.findByRole("textbox", { name: "Сообщение коммита" }), { target: { value: "Исправить ошибку" } });
+  menu("Действия коммита", "Коммит и отправка");
+  await waitFor(() => expect(report.mock.calls).toEqual([
+    ["running", "Отправка коммитов"],
+    ["error", "Коммит сохранён, отправка не удалась", "Error: отправка отклонена"],
+  ]));
+  expect(startOperation.mock.calls).toEqual([["Создание коммита"]]);
 });
 
 test("переход из файла коммита сохраняет поиск и выбранную строку истории", async () => {

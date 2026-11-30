@@ -1,4 +1,6 @@
 pub mod claude;
+#[cfg(target_os = "macos")]
+mod clipboard_macos;
 pub mod codex;
 mod codex_rpc;
 pub mod conversations;
@@ -12,6 +14,7 @@ mod languages;
 pub mod lifecycle;
 pub mod model;
 mod notifications;
+mod postgresql;
 pub mod preparation;
 pub mod processes;
 mod session_titles;
@@ -812,7 +815,10 @@ fn create_group(
 }
 
 #[tauri::command(async)]
-fn project_branches(core: State<'_, Arc<Mutex<Core>>>, project_id: String) -> Result<Vec<String>> {
+fn project_branches(
+    core: State<'_, Arc<Mutex<Core>>>,
+    project_id: String,
+) -> Result<Vec<workspaces::ProjectBranch>> {
     workspaces::project_branches(core.inner(), &project_id)
 }
 
@@ -926,7 +932,7 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             {
-                use tauri::menu::{MenuBuilder, SubmenuBuilder};
+                use tauri::menu::{MenuBuilder, MenuItem, SubmenuBuilder};
                 // ⌘W обрабатывается интерфейсом как закрытие вкладки, а не окна.
                 let application = SubmenuBuilder::new(app, "Yade")
                     .about(None)
@@ -938,13 +944,14 @@ pub fn run() {
                     .separator()
                     .quit()
                     .build()?;
+                let paste = MenuItem::with_id(app, "paste", "Вставить", true, Some("Cmd+V"))?;
                 let edit = SubmenuBuilder::new(app, "Правка")
                     .undo()
                     .redo()
                     .separator()
                     .cut()
                     .copy()
-                    .paste()
+                    .item(&paste)
                     .select_all()
                     .build()?;
                 let window = SubmenuBuilder::new(app, "Окно")
@@ -957,6 +964,11 @@ pub fn run() {
                         .items(&[&application, &edit, &window])
                         .build()?,
                 )?;
+                app.on_menu_event(|app, event| {
+                    if event.id().as_ref() == "paste" {
+                        clipboard_macos::paste(app);
+                    }
+                });
             }
             executors::initialize(&app.path().resource_dir()?);
             let directory = app.path().app_data_dir()?;
@@ -980,9 +992,19 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             notifications::prepare(&core.store);
             app.manage(Arc::new(Mutex::new(core)));
+            app.manage(postgresql::DatabaseState::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            postgresql::list_database_profiles,
+            postgresql::save_database_profile,
+            postgresql::delete_database_profile,
+            postgresql::test_database_connection,
+            postgresql::read_database_catalog,
+            postgresql::read_database_relation,
+            postgresql::read_database_rows,
+            postgresql::run_database_query,
+            postgresql::cancel_database_query,
             notifications::load_notification_settings,
             notifications::set_notification_enabled,
             has_active_work,

@@ -51,7 +51,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
-test("терминал блокирует ввод до готовности редактора zsh", async () => {
+test("поле команд появляется только после готовности редактора zsh", async () => {
   const panel = render(<TerminalPanel workspaceId="w1" id="t1" active />);
   const terminal = panel.container.querySelector(".terminal-screen")!;
   expect(screen.getByRole("status").textContent).toBe("Терминал запускается…");
@@ -59,9 +59,9 @@ test("терминал блокирует ввод до готовности р�
   expect(native.focus).not.toHaveBeenCalled();
 
   output("\x1b]777;secret;P;0\x07");
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith("terminal_shell_context", { workspaceId: "w1", id: "t1" }));
+  await waitFor(() => expect(native.focus).toHaveBeenCalled());
   expect(screen.getByRole("status")).toBeTruthy();
-  expect(terminal.hasAttribute("inert")).toBe(true);
+  expect(terminal.hasAttribute("inert")).toBe(false);
   expect(screen.queryByRole("textbox", { name: "Команда терминала" })).toBeNull();
 
   output("\x1b]777;secret;B\x07");
@@ -71,6 +71,25 @@ test("терминал блокирует ввод до готовности р�
   fireEvent.change(input, { target: { value: "pwd" } });
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("submit_terminal", { workspaceId: "w1", id: "t1", command: "pwd" }));
+});
+
+test.each(["без вывода", "с приглашением"])("PTY принимает ввод при запуске %s", async scenario => {
+  const prompt = "\x1b]777;secret;P;0\x07";
+  if (scenario === "с приглашением") output(`${prompt}Введите имя: `);
+  const panel = render(<TerminalPanel workspaceId="w1" id="t1" active />);
+  const terminal = panel.container.querySelector(".terminal-screen")!;
+  await waitFor(() => expect(native.focus).toHaveBeenCalled());
+  expect(terminal.classList.contains("terminal-idle-screen")).toBe(false);
+  expect(terminal.hasAttribute("inert")).toBe(false);
+  expect(screen.getByRole("status").textContent).toBe("Терминал запускается…");
+  expect(screen.queryByRole("textbox", { name: "Команда терминала" })).toBeNull();
+  native.data("ответ\r");
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("write_terminal", { workspaceId: "w1", id: "t1", data: "ответ\r" }));
+
+  output(`${scenario === "без вывода" ? prompt : ""}\x1b]777;secret;B\x07`);
+  await screen.findByRole("textbox", { name: "Команда терминала" });
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(terminal.classList.contains("terminal-idle-screen")).toBe(true);
 });
 
 test("повторное открытие терминала использует уже подтверждённую готовность zsh", async () => {

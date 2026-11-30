@@ -102,15 +102,15 @@ function FileTree({ storageKey, refresh, ...tree }: FileTreeProps & { storageKey
   </>;
 }
 
-function FileDrafts({ workspaceId, open }: { workspaceId: string; open: (path: string) => void }) {
+function FileDrafts({ workspaceId, open, refresh }: { workspaceId: string; open: (path: string) => void; refresh: number }) {
   const [paths, setPaths] = useState<string[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
     let ignore = false;
-    invoke<string[]>("list_file_drafts", { workspaceId }).then(value => { if (!ignore) setPaths(value); })
+    invoke<string[]>("list_file_drafts", { workspaceId }).then(value => { if (!ignore) { setPaths(value); setError(""); } })
       .catch(reason => { if (!ignore) setError(String(reason)); });
     return () => { ignore = true; };
-  }, [workspaceId]);
+  }, [workspaceId, refresh]);
   return <section aria-label="Сохранённые черновики">
     <h3>Сохранённые черновики</h3>
     {error && <p role="alert">{error}</p>}
@@ -130,7 +130,7 @@ export function FileBrowser({ workspaceId, projectId = workspaceId, gitRef = nul
     {!embedded && <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>Файлы</button>}
     {expanded && <>
       <div className="ide-files-heading"><strong>Файлы</strong><button className="ide-icon-button" aria-label="Обновить дерево" title="Обновить дерево" onClick={refreshTree}><Icon name="refresh" /></button></div>
-      <FileDrafts key={`drafts:${refresh}`} workspaceId={workspaceId} open={open} />
+      <FileDrafts key={workspaceId} workspaceId={workspaceId} open={open} refresh={refresh} />
       <FileTree key={storageKey} storageKey={storageKey} refresh={refresh} workspaceId={workspaceId} open={open} selectedPath={selectedPath} />
     </>}
   </section>;

@@ -23,7 +23,7 @@ function fixture(): Snapshot {
 }
 
 function overviewActions() {
-  return { selectProject: vi.fn(), selectWorkspace: vi.fn(), openSession: vi.fn(), openTerminal: vi.fn(), removeEntry: vi.fn(), add: vi.fn() };
+  return { selectProject: vi.fn(), selectWorkspace: vi.fn(), openSession: vi.fn(), openTerminal: vi.fn(), removeWorkspace: vi.fn(), removeEntry: vi.fn(), add: vi.fn() };
 }
 
 function overview(data: Snapshot, busy = false) {
@@ -115,6 +115,31 @@ test("поиск в мониторинге находит проекты, про
   expect(screen.getByRole("button", { name: "Свернуть или развернуть пространство Основное" }).getAttribute("aria-expanded")).toBe("false");
 });
 
+test("клик поднимает проект в начало списка и сбрасывает поиск", () => {
+  const data = fixture();
+  const actions = overviewActions();
+  const view = render(<ProjectOverview data={data} busy={false} {...actions} />);
+  const order = () => screen.getAllByRole("article").map(element => element.getAttribute("aria-label"));
+  const added = { ...data.projects[0], id: "p3", name: "Новый" };
+  view.rerender(<ProjectOverview data={{ ...data, projects: [...data.projects, added] }} busy={false} {...actions} />);
+
+  fireEvent.click(screen.getByRole("button", { name: /^Второй/ }));
+  expect(actions.selectProject).toHaveBeenLastCalledWith(data.projects[1]);
+  expect(order()).toEqual(["Проект Второй", "Проект Новый", "Проект Первый"]);
+
+  const search = screen.getByRole<HTMLInputElement>("searchbox", { name: "Поиск в мониторинге" });
+  fireEvent.change(search, { target: { value: "первый" } });
+  expect(order()).toEqual(["Проект Первый"]);
+  const panel = screen.getByRole("complementary", { name: "Обзор проектов" });
+  panel.scrollTop = 100;
+  fireEvent.click(screen.getByRole("button", { name: /^Первый/ }));
+
+  expect(actions.selectProject).toHaveBeenLastCalledWith(data.projects[0]);
+  expect(search.value).toBe("");
+  expect(order()).toEqual(["Проект Первый", "Проект Второй", "Проект Новый"]);
+  expect(panel.scrollTop).toBe(0);
+});
+
 test("проекты отсортированы по последней работе, при равных и неизвестных датах сохраняется исходный порядок", () => {
   const data = fixture();
   data.projects[0].lastActivityAt = 1000;
@@ -154,7 +179,7 @@ test("фоновая активность и выбор проекта обно�
   expect(order()).toEqual(["Проект Первый", "Проект Второй"]);
 });
 
-test("в каждом пространстве показаны три последних чата, Еще добавляет следующие три независимо от соседних пространств", () => {
+test("в каждом пространстве показаны три последних чата, Ещё добавляет следующие три независимо от соседних пространств", () => {
   const data = fixture();
   data.sessions = Array.from({ length: 8 }, (_, index) => ({
     ...data.sessions[0], id: `s${index}`, title: `Чат ${index}`, lastActivityAt: index * 1000,
@@ -170,17 +195,17 @@ test("в каждом пространстве показаны три посл�
   expect(names()).toEqual(["Чат 7", "Чат 6", "Чат 5"]);
   expect(second.getAllByRole("button", { name: /^Соседний/ })).toHaveLength(3);
   expect(screen.getByText("1 пространство · 8 агентов")).toBeTruthy();
-  fireEvent.click(first.getByRole("button", { name: "Еще" }));
+  fireEvent.click(first.getByRole("button", { name: "Ещё" }));
   expect(names()).toEqual(["Чат 7", "Чат 6", "Чат 5", "Чат 4", "Чат 3", "Чат 2"]);
   expect(second.getAllByRole("button", { name: /^Соседний/ })).toHaveLength(3);
-  fireEvent.click(first.getByRole("button", { name: "Еще" }));
+  fireEvent.click(first.getByRole("button", { name: "Ещё" }));
   expect(names()).toEqual(["Чат 7", "Чат 6", "Чат 5", "Чат 4", "Чат 3", "Чат 2", "Чат 1", "Чат 0"]);
-  expect(first.queryByRole("button", { name: "Еще" })).toBeNull();
-  expect(second.getByRole("button", { name: "Еще" })).toBeTruthy();
+  expect(first.queryByRole("button", { name: /^Ещё/ })).toBeNull();
+  expect(second.getByRole("button", { name: "Ещё" })).toBeTruthy();
   expect(data.sessions.map(session => session.id)).toEqual(original);
 });
 
-test("обновление времени использования поднимает чат в первые три, при равных и неизвестных датах порядок устойчив", () => {
+test("скрытый чат сохраняет место до повторного открытия обзора, поиск и Ещё показывают его в исходном порядке", () => {
   const data = fixture();
   data.sessions = [
     { ...data.sessions[0], id: "old", title: "Старый", lastActivityAt: 1000 },
@@ -190,16 +215,55 @@ test("обновление времени использования подни�
   ];
   const actions = overviewActions();
   const view = render(<ProjectOverview data={data} busy={false} {...actions} />);
-  const rows = () => [...view.container.querySelectorAll(".overview-session strong")].map(element => element.textContent);
+  const rows = () => screen.getAllByRole("button").filter(button => button.classList.contains("overview-session"))
+    .map(button => button.querySelector("strong")?.textContent);
   expect(rows()).toEqual(["Свежий", "Та же дата", "Старый"]);
-  view.rerender(<ProjectOverview data={{ ...data, sessions: data.sessions.map(session => session.id === "unknown" ? { ...session, lastActivityAt: 4000 } : session) }} busy={false} {...actions} />);
+  const updated = { ...data, sessions: data.sessions.map(session => session.id === "unknown" ? { ...session, state: "waiting", lastActivityAt: 4000 } : session) };
+  view.rerender(<ProjectOverview data={updated} busy={false} {...actions} />);
+  expect(rows()).toEqual(["Свежий", "Та же дата", "Старый"]);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "main" } });
+  expect(rows()).toEqual(["Свежий", "Та же дата", "Старый", "Без даты"]);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Ещё · 1 ждёт ответа" }));
+  expect(rows()).toEqual(["Свежий", "Та же дата", "Старый", "Без даты"]);
+  expect(screen.queryByRole("button", { name: /^Ещё/ })).toBeNull();
+  view.unmount();
+  overview(updated);
   expect(rows()).toEqual(["Без даты", "Свежий", "Та же дата"]);
-  fireEvent.click(screen.getByRole("button", { name: "Еще" }));
-  expect(rows()).toEqual(["Без даты", "Свежий", "Та же дата", "Старый"]);
-  expect(screen.queryByRole("button", { name: "Еще" })).toBeNull();
 });
 
-test("терминалы и разговоры входят в общие три последних элемента и Еще, закрытая вкладка не скрывает терминал", () => {
+test("обновление двух терминалов сохраняет строки и цель клика, новые записи добавляются в порядке появления", () => {
+  const data = fixture();
+  const terminal = { id: "первый", workspaceId: "w1", state: "running", exitCode: null, error: null,
+    execution: { executor: "codex", state: "running" }, lastActivityAt: 10 };
+  data.terminals = [terminal, { ...terminal, id: "второй", lastActivityAt: 5 }];
+  const actions = overviewActions();
+  const view = render(<ProjectOverview data={data} busy={false} {...actions} />);
+  const rows = () => [...view.container.querySelectorAll(".overview-projects .overview-session")];
+  const target = rows()[1];
+  const waiting = { ...data.terminals[1], lastActivityAt: 30, execution: { ...terminal.execution, state: "waiting" } };
+  const added = { ...terminal, id: "третий", lastActivityAt: 20, execution: { ...terminal.execution, state: "unknown" } };
+  view.rerender(<ProjectOverview data={{ ...data, terminals: [waiting, added, terminal] }} busy={false} {...actions} />);
+  expect(rows()[1]).toBe(target);
+  expect(target.textContent).toContain("Ждёт ответа");
+  fireEvent.click(target);
+  expect(actions.openTerminal).toHaveBeenCalledWith(waiting);
+
+  const failed = { ...data.sessions[0], id: "ошибка", title: "Проверка сборки", state: "failed", lastActivityAt: 40 };
+  const done = { ...failed, id: "готово", title: "Готовый отчёт", state: "completed" };
+  view.rerender(<ProjectOverview data={{ ...data, sessions: [...data.sessions, failed, done],
+    terminals: [added, { ...terminal, lastActivityAt: 50 }, waiting] }} unseenCompletions={new Set(["session:готово"])} busy={false} {...actions} />);
+  expect(rows()[1]).toBe(target);
+  const results = within(screen.getByRole("region", { name: "Новые результаты" }));
+  expect(results.getAllByRole("button")).toHaveLength(1);
+  expect(results.getByRole("button", { name: /Готовый отчёт.*Первый › Основное/ })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Ещё · 1 ошибка · 1 требует проверки · 1 новый результат" }));
+  expect(rows().map(row => row.querySelector("strong")?.textContent)).toEqual([
+    "Терминал первый", "Терминал второй", "Проверка", "Терминал третий", "Проверка сборки", "Готовый отчёт",
+  ]);
+});
+
+test("терминалы и разговоры входят в общие три последних элемента и Ещё, закрытая вкладка не скрывает терминал", () => {
   const data = fixture();
   data.sessions[0].lastActivityAt = 3000;
   data.sessions.push({ ...data.sessions[0], id: "old", title: "Старый разговор", lastActivityAt: 1000 });
@@ -221,9 +285,9 @@ test("терминалы и разговоры входят в общие три
   fireEvent.click(first.getByRole("button", { name: /^Терминал t1/ }));
   expect(actions.openTerminal).toHaveBeenCalledWith(data.terminals[0]);
   expect(actions.openSession).not.toHaveBeenCalled();
-  fireEvent.click(first.getByRole("button", { name: "Еще" }));
+  fireEvent.click(first.getByRole("button", { name: "Ещё" }));
   expect(names()).toEqual(["Терминал t1", "Проверка", "Терминал t2", "Старый разговор"]);
-  expect(first.queryByRole("button", { name: "Еще" })).toBeNull();
+  expect(first.queryByRole("button", { name: /^Ещё/ })).toBeNull();
   expect(screen.queryByRole("button", { name: /^Терминал foreign/ })).toBeNull();
 });
 

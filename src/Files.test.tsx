@@ -103,6 +103,33 @@ test("дерево обновляется каждые пять секунд и 
   }
 });
 
+test("обновление дерева сохраняет черновики до получения нового списка", async () => {
+  let reading = 0;
+  let finish!: (paths: string[]) => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === "list_directory") return [];
+    if (command === "list_file_drafts") {
+      if (++reading === 1) return ["старый.md"];
+      if (reading === 2) throw new Error("черновики недоступны");
+      return new Promise<string[]>(resolve => { finish = resolve; });
+    }
+    throw new Error(command);
+  });
+  render(<FileBrowser workspaceId="drafts-worktree" open={vi.fn()} embedded />);
+  const old = await screen.findByRole("button", { name: "старый.md" });
+  const refresh = screen.getByRole("button", { name: "Обновить дерево" });
+  fireEvent.click(refresh);
+  await screen.findByRole("alert");
+  expect(screen.getByRole("button", { name: "старый.md" })).toBe(old);
+  fireEvent.click(refresh);
+  await waitFor(() => expect(finish).toBeDefined());
+  expect(screen.getByRole("button", { name: "старый.md" })).toBe(old);
+  await act(async () => finish(["новый.md"]));
+  expect(screen.getByRole("button", { name: "новый.md" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "старый.md" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 test("редактирование сразу сохраняет черновик, Cmd+S записывает файл без панели сохранения", async () => {
   const { document } = fixture();
   const dirty = vi.fn();

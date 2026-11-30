@@ -58,6 +58,8 @@ pub struct NewWorktree {
     pub path: String,
     pub source_ref: String,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub use_existing_branch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

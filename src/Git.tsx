@@ -14,11 +14,35 @@ import type { GitBranch, GitChange, GitCommitDetails, GitDiff, GitStash, GitStat
 import "./git.css";
 
 interface Confirmation { title: string; command: string; args: Record<string, unknown>; description?: string; field?: "name" | "message"; value: string; checkout?: boolean }
-export interface GitRequest { workspaceId: string; action: "changes" | "history" | "switch" | "create_branch" | "fetch" | "pull" | "push" }
+export interface GitRequest { workspaceId: string; action: "changes" | "history" | "switch" | "create_branch" | "pull" | "push" }
+type StartGitOperation = (label: string) => (phase: "running" | "success" | "error", message: string, detail?: string) => void;
 
 const fileCountForm = new Intl.PluralRules("ru");
+const operations: Record<string, [label: string, success: string]> = {
+  pull: ["Обновление ветки", "Ветка актуальна"],
+  push: ["Отправка коммитов", "Отправка завершена"],
+  commit_git: ["Создание коммита", "Коммит создан"],
+  amend: ["Дополнение коммита", "Коммит дополнен"],
+  switch: ["Переключение ветки", "Ветка переключена"],
+  create_branch: ["Создание ветки", "Ветка создана"],
+  delete_branch: ["Удаление ветки", "Ветка удалена"],
+  merge: ["Слияние веток", "Слияние завершено"],
+  cherry_pick: ["Применение коммита", "Коммит применён"],
+  revert: ["Отмена коммита", "Коммит отменён"],
+  create_tag: ["Создание тега", "Тег создан"],
+  delete_tag: ["Удаление тега", "Тег удалён"],
+  stash_save: ["Откладывание изменений", "Изменения отложены"],
+  stash_apply: ["Восстановление отложенных изменений", "Отложенные изменения восстановлены"],
+  stash_drop: ["Удаление отложенных изменений", "Отложенные изменения удалены"],
+  continue: ["Продолжение операции Git", "Операция Git завершена"],
+  abort: ["Прерывание операции Git", "Операция Git прервана"],
+  stage_git_files: ["Подготовка файлов к коммиту", "Файлы подготовлены к коммиту"],
+  stage_git_hunk: ["Подготовка фрагмента к коммиту", "Фрагмент подготовлен к коммиту"],
+  unstage_git_files: ["Исключение файлов из коммита", "Файлы исключены из коммита"],
+  discard_git_file: ["Откат изменений файла", "Изменения файла отменены"],
+};
 
-function Repository({ target, projectId, open, center, children, referenceChanged, beforeOperation, active, request, requestHandled }: { target: GitTarget; projectId: string; open: (path: string) => void; center?: HTMLElement | null; children: ReactNode; referenceChanged?: (reference: string, repository: string) => void; beforeOperation?: () => Promise<void>; active: boolean; request?: GitRequest | null; requestHandled?: () => void }) {
+function Repository({ target, projectId, open, center, children, referenceChanged, beforeOperation, startOperation, active, request, requestHandled }: { target: GitTarget; projectId: string; open: (path: string) => void; center?: HTMLElement | null; children: ReactNode; referenceChanged?: (reference: string, repository: string) => void; beforeOperation?: () => Promise<void>; startOperation?: StartGitOperation; active: boolean; request?: GitRequest | null; requestHandled?: () => void }) {
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [branches, setBranches] = useState<GitBranch[]>([]);
   const [stashes, setStashes] = useState<GitStash[]>([]);
@@ -27,6 +51,7 @@ function Repository({ target, projectId, open, center, children, referenceChange
   const [result, setResult] = useState("");
   const [mode, setMode] = useState<"changes" | "history">("changes");
   const [comparison, setComparison] = useState<GitComparison | null>(null);
+  const [comparisonStale, setComparisonStale] = useState(false);
   const [tabs, setTabs] = useState<{ path: string; historical?: string; base?: string; left: number; right: number }[]>([]);
   const [branchComparison, setBranchComparison] = useState<GitCommitDetails | null>(null);
   const [query, setQuery] = useState("");
@@ -72,21 +97,34 @@ function Repository({ target, projectId, open, center, children, referenceChange
     setRevision(current => current + 1);
     return value;
   }
-  async function refresh() {
+  async function refresh(manual = false) {
     if (running.current) return;
     running.current = true; setBusy(true); setError(""); ++reading.current;
+    const report = manual ? startOperation?.("Обновление состояния Git") : undefined;
     const viewed = comparisonRef.current;
-    setComparison(current => current ? { ...current, diff: null } : null);
-    try { await beforeOperation?.(); const value = await load(); await restoreComparison(viewed, value); } catch (reason) { if (mounted.current) setError(String(reason)); }
+    if (viewed?.diff) setComparisonStale(true);
+    try {
+      await beforeOperation?.();
+      const value = await load();
+      await restoreComparison(viewed, value);
+      report?.("success", "Состояние Git обновлено");
+    } catch (reason) {
+      if (mounted.current) setError(String(reason));
+      report?.("error", "Не удалось обновить состояние Git", String(reason));
+    }
     finally { running.current = false; if (mounted.current) setBusy(false); }
   }
   async function run(command: string, args: Record<string, unknown>, pushAfter = false) {
     if (running.current) return;
-    if (pushAfter || (args.action as { kind?: string } | undefined)?.kind === "push") setForce(false);
+    let kind = (args.action as { kind?: string } | undefined)?.kind ?? command;
+    if (pushAfter || kind === "push") setForce(false);
     running.current = true; setBusy(true); setError(""); setResult(""); ++reading.current;
+    let [label, success] = operations[kind] ?? ["Операция Git", "Операция Git завершена"];
+    const report = startOperation?.(label);
+    let failure: { message: string; detail: string } | undefined;
     const viewed = comparisonRef.current;
-    const isCommit = command === "commit_git" || (args.action as { kind?: string } | undefined)?.kind === "amend";
-    setComparison(current => current ? { ...current, diff: null } : null);
+    const isCommit = kind === "commit_git" || kind === "amend";
+    if (viewed?.diff) setComparisonStale(true);
     try {
       await beforeOperation?.();
       const output = await invoke<string | null>(command, { target, ...args });
@@ -98,13 +136,26 @@ function Repository({ target, projectId, open, center, children, referenceChange
         }
       }
       if (pushAfter) {
+        kind = "push";
+        [label] = operations.push;
+        success = "Коммит сохранён и отправлен";
+        report?.("running", label);
         const output = await invoke<string>("git_action", { target, action: { kind: "push", remote: status?.upstream ? null : remote, force } });
         if (mounted.current) setResult(output || "Коммиты отправлены.");
       }
-    } catch (reason) { if (mounted.current) setError(String(reason)); }
+    } catch (reason) {
+      const message = pushAfter && kind === "push" ? "Коммит сохранён, отправка не удалась" : `Ошибка Git · ${label}`;
+      failure = { message, detail: String(reason) };
+      if (mounted.current) setError(failure.detail);
+    }
     finally {
-      try { const value = await load(); await restoreComparison(viewed, value); } catch (reason) { if (mounted.current) setError(current => `${current}\nСостояние Git не прочитано: ${String(reason)}`); }
+      try { const value = await load(); await restoreComparison(viewed, value); } catch (reason) {
+        failure ??= { message: "Операция выполнена, но состояние Git не обновилось", detail: String(reason) };
+        if (mounted.current) setError(current => `${current}\nСостояние Git не прочитано: ${String(reason)}`);
+      }
       running.current = false; if (mounted.current) setBusy(false);
+      if (failure) report?.("error", failure.message, failure.detail);
+      else report?.("success", success);
     }
   }
   async function restoreComparison(viewed: GitComparison | null, value?: GitStatus) {
@@ -125,6 +176,7 @@ function Repository({ target, projectId, open, center, children, referenceChange
       if (!historical && right === 2 && change && !change.conflict && change.worktree !== " ") diff = await invoke<GitDiff>("git_diff", { target, path });
       if (!mounted.current || id !== reading.current) return;
       setComparison({ path, versions, left, right, diff, historical, base });
+      setComparisonStale(false);
       setTabs(current => current.some(tab => tab.path === path && tab.historical === historical && tab.base === base) ? current : [...current, { path, historical, base, left, right }]);
     } catch (reason) { if (mounted.current && id === reading.current) setError(current => snapshot && current ? `${current}\nСравнение не обновлено: ${String(reason)}` : String(reason)); }
     finally { if (mounted.current && id === reading.current) setBusy(false); }
@@ -142,7 +194,7 @@ function Repository({ target, projectId, open, center, children, referenceChange
   function confirmAction(kind: string, reference: string, title: string) {
     setConfirmation({ title, command: "git_action", args: { action: { kind, ...(kind === "create_branch" ? { start: reference } : { reference }) } }, field: ["create_branch", "create_tag"].includes(kind) ? "name" : undefined, value: "", description: kind === "create_branch" && reference === "HEAD" ? undefined : branches.find(branch => branch.reference === reference)?.name ?? reference, checkout: kind === "create_branch" ? true : undefined });
   }
-  function network(kind: "fetch" | "pull" | "push", pushForce = force) {
+  function network(kind: "pull" | "push", pushForce = force) {
     if (kind === "push" && !status?.upstream && status?.remotes.length !== 1) setConfirmation({ title: "Отправить коммиты", command: "push", args: {}, value: "", description: `Ветка ${status?.reference}` });
     else void run("git_action", { action: { kind, ...(kind === "push" ? { remote: status?.upstream ? null : remote, force: pushForce } : {}) } });
   }
@@ -216,6 +268,7 @@ function Repository({ target, projectId, open, center, children, referenceChange
     : [{ ...draft.lists[0], files: visibleChanges }];
   const commitDisabled = busy || (!staged.length && !amend) || (amend && !amendHead) || !draft.message.trim() || !!conflicts.length;
   const showHistory = mode === "history" && !comparison && !branchComparison;
+  const announceBusy = busy && (!startOperation || !running.current);
   function listId(path: string) { return Object.hasOwn(draft.assignments, path) ? draft.assignments[path] : "default"; }
   function fileRow(change: GitChange) {
     const prepared = change.index !== " " && change.index !== "?";
@@ -249,7 +302,7 @@ function Repository({ target, projectId, open, center, children, referenceChange
     </div></GitMenu>;
   }
 
-  const main = <div className="git-main">
+  const main = <div className="git-main" data-busy={busy || undefined}>
     <div className="git-tabs" role="tablist" aria-label="Вкладки Git">
       {tabs.map((tab, index) => {
         const selected = comparison?.path === tab.path && comparison.historical === tab.historical && comparison.base === tab.base;
@@ -258,15 +311,15 @@ function Repository({ target, projectId, open, center, children, referenceChange
       {mode === "history" && <div className={`git-tab ${!comparison ? "active" : ""}`}><button role="tab" aria-selected={!comparison} onClick={() => showMode("history")}><Icon name="history" />История коммитов</button></div>}
       {!tabs.length && mode === "changes" && <div className="git-tab active"><span><Icon name="git" />Изменения</span></div>}
     </div>
-    {(error || storageError || result || busy) && <div className="git-notices">
-      {busy && <span className="ide-visually-hidden" role="status">Выполняется операция Git…</span>}{error && <pre className="git-notice error" role="alert">{error}</pre>}{storageError && <p className="git-notice error" role="alert">{storageError}</p>}
+    {(error || storageError || result || announceBusy) && <div className="git-notices">
+      {announceBusy && <span className="ide-visually-hidden" role="status">Выполняется операция Git…</span>}{error && <pre className="git-notice error" role="alert">{error}</pre>}{storageError && <p className="git-notice error" role="alert">{storageError}</p>}
       {result && <div className="git-result"><pre role="status">{result.trim()}</pre><button className="ide-icon-button" aria-label="Закрыть результат Git" onClick={() => setResult("")}><Icon name="close" /></button></div>}
     </div>}
     {status?.operation && <div className="git-operation"><Icon name="info" /><span>Незавершённая операция: {({ merge: "слияние", rebase: "перебазирование", cherry_pick: "применение коммита", revert: "отмена коммита" } as Record<string, string>)[status.operation]}. {conflicts.length ? "Разрешите конфликты и подготовьте файлы." : "Изменения готовы к продолжению."}</span><button disabled={busy || !!conflicts.length} onClick={() => void run("git_action", { action: { kind: "continue" } })}>Продолжить</button><button disabled={busy} onClick={() => setConfirmation({ title: "Прервать операцию Git?", command: "git_action", args: { action: { kind: "abort" } }, description: "Git вернёт состояние до начала операции. Правки, сделанные при разрешении конфликтов, могут быть потеряны.", value: "" })}>Прервать…</button></div>}
     {status && mode === "history" && <div className="git-history-host" hidden={!showHistory}><GitHistoryView target={target} status={status} branches={branches} reference={reference} revision={revision} busy={busy} active={showHistory && active} compare={(hash, path) => void compare(path, 0, 1, hash)} action={confirmAction} network={network} /></div>}
     {branchComparison && !comparison ? <section className="git-branch-comparison"><div className="git-file-toolbar"><Icon name="git" /><strong>Сравнение веток</strong><span className="ide-toolbar-spacer" /><button onClick={() => setBranchComparison(null)}>Вернуться к истории</button></div><p className="git-empty">{branchComparison.message.slice(0, 8)} → {branchComparison.hash.slice(0, 8)} · {branchComparison.files.length} файлов</p><div className="git-commit-files">{branchComparison.files.map(file => <button key={file.path} disabled={busy} onClick={() => void compare(file.path, 0, 1, branchComparison.hash, branchComparison.message)}><FileIcon path={file.path} /><span>{file.path}</span><small className="git-added">+{file.added ?? "—"}</small><small className="git-deleted">−{file.deleted ?? "—"}</small></button>)}</div>{!branchComparison.files.length && <p className="git-empty">Ветки содержат одинаковые файлы</p>}</section> : showHistory ? null : <>
       {comparison ? <>
-        <GitDiffView key={`${comparison.path}:${comparison.historical}`} comparison={comparison} change={setComparison} busy={busy || !active} stage={(expected, hunk) => void run("stage_git_hunk", { expected, hunk })}
+        <GitDiffView key={`${comparison.path}:${comparison.historical}`} comparison={comparison} change={setComparison} busy={busy || !active} stale={comparisonStale} stage={(expected, hunk) => void run("stage_git_hunk", { expected, hunk })}
           previous={changes.findIndex(change => change.path === comparison.path) > 0 ? () => { const change = changes[changes.findIndex(change => change.path === comparison.path) - 1]; void compare(change.path, change.conflict ? 0 : change.worktree === " " ? 0 : 1, change.conflict ? 1 : change.worktree === " " ? 1 : 2); } : undefined}
           next={changes.findIndex(change => change.path === comparison.path) < changes.length - 1 && !comparison.historical ? () => { const change = changes[changes.findIndex(change => change.path === comparison.path) + 1]; void compare(change.path, change.conflict ? 0 : change.worktree === " " ? 0 : 1, change.conflict ? 1 : change.worktree === " " ? 1 : 2); } : undefined}
           discard={expected => setConfirmation({ title: "Откатить изменения файла?", command: "discard_git_file", args: { expected }, description: `${expected.path}\nНеподготовленные изменения будут потеряны. Неотслеживаемый файл будет удалён. Подготовленные изменения сохранятся.`, value: "" })}
@@ -275,9 +328,8 @@ function Repository({ target, projectId, open, center, children, referenceChange
     </>}
   </div>;
   return <>
-    <div className="git-sidebar">
-      <div className="git-panel-heading"><strong>{mode === "changes" ? "Коммит" : "Git"}</strong><span className="ide-toolbar-spacer" /><button className="ide-icon-button" disabled={busy} aria-label="Обновить Git" title="Обновить" onClick={() => void refresh()}><Icon name="refresh" /></button><GitMenu label="Действия Git" disabled={busy || !active} items={[
-        { label: "Получить изменения", icon: "download", disabled: !status?.remotes.length, run: () => network("fetch") },
+    <div className="git-sidebar" data-busy={busy || undefined}>
+      <div className="git-panel-heading"><strong>{mode === "changes" ? "Коммит" : "Git"}</strong><span className="ide-toolbar-spacer" /><button className="ide-icon-button" disabled={busy} aria-label="Обновить Git" title="Обновить" onClick={() => void refresh(true)}><Icon name="refresh" /></button><GitMenu label="Действия Git" disabled={busy || !active} items={[
         { label: "Обновить ветку", icon: "refresh", disabled: !status?.upstream, run: () => network("pull") },
         { label: "Отправить коммиты", icon: "send", disabled: !status?.remotes.length, run: () => network("push") },
         { label: "Новая ветка…", icon: "plus", run: () => confirmAction("create_branch", "HEAD", "Новая ветка") },
@@ -350,7 +402,7 @@ function Repository({ target, projectId, open, center, children, referenceChange
     </div>
     {center ? createPortal(main, center) : center === undefined ? main : null}
     {confirmation && <IdeDialog title={confirmation.title} className="git-confirm-dialog" close={() => setConfirmation(null)}><form onSubmit={event => { event.preventDefault(); void submitConfirmation(); }}>
-      {confirmation.description && <p>{confirmation.description}</p>}{confirmation.field && <label>{confirmation.field === "name" ? "Название" : "Описание"}<input autoFocus value={confirmation.value} onChange={event => setConfirmation({ ...confirmation, value: event.target.value })} required /></label>}
+      {confirmation.description && <p>{confirmation.description}</p>}{confirmation.field && <label>{confirmation.field === "name" ? "Название" : "Описание"}<input value={confirmation.value} onChange={event => setConfirmation({ ...confirmation, value: event.target.value })} required /></label>}
       {confirmation.checkout !== undefined && <label className="confirmation"><input type="checkbox" checked={confirmation.checkout} onChange={event => setConfirmation({ ...confirmation, checkout: event.target.checked })} />Переключиться на новую ветку</label>}
       {["push", "commit_push"].includes(confirmation.command) && <><SettingsSelect label="Удалённый репозиторий" allowDefault={false} value={remote} choices={(status?.remotes ?? []).map(name => ({ value: name, label: name }))} change={value => setRemote(value ?? "")} /><label className="confirmation"><input type="checkbox" checked={force} onChange={event => setForce(event.target.checked)} />Принудительная отправка</label></>}
       <div className="git-confirm-buttons"><button type="button" onClick={() => setConfirmation(null)}>Отмена</button><button className="git-primary" type="submit" disabled={busy || (!!confirmation.field && !confirmation.value.trim()) || (["push", "commit_push"].includes(confirmation.command) && !remote)}>Подтвердить</button></div>
@@ -358,7 +410,7 @@ function Repository({ target, projectId, open, center, children, referenceChange
   </>;
 }
 
-export default function Git({ workspaceId, projectId = workspaceId, open, embedded = false, active = true, center, referenceChanged, beforeOperation, request, requestHandled }: { workspaceId: string; projectId?: string; open: (path: string) => void; embedded?: boolean; active?: boolean; center?: HTMLElement | null; referenceChanged?: (reference: string, repository: string) => void; beforeOperation?: () => Promise<void>; request?: GitRequest | null; requestHandled?: () => void }) {
+export default function Git({ workspaceId, projectId = workspaceId, open, embedded = false, active = true, center, referenceChanged, beforeOperation, startOperation, request, requestHandled }: { workspaceId: string; projectId?: string; open: (path: string) => void; embedded?: boolean; active?: boolean; center?: HTMLElement | null; referenceChanged?: (reference: string, repository: string) => void; beforeOperation?: () => Promise<void>; startOperation?: StartGitOperation; request?: GitRequest | null; requestHandled?: () => void }) {
   const [expanded, setExpanded] = useState(embedded && active);
   const [repositories, setRepositories] = useState<string[] | null>(null);
   const [repository, setRepository] = useState("");
@@ -374,7 +426,7 @@ export default function Git({ workspaceId, projectId = workspaceId, open, embedd
   const message = error ? <p className="git-empty" role="alert">{error}</p> : repositories?.length === 0 ? <p className="git-empty">В пространстве нет Git-репозиториев. Вложенные проекты добавляются в группу отдельно.</p> : <p className="git-empty" role="status">Загрузка репозитория…</p>;
   return <section className={`git-workspace ${center === undefined ? "standalone" : ""}`} aria-label="Git пространства">
     {!embedded && <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>Git</button>}
-    {expanded && (repositories?.length ? <Repository key={`${workspaceId}:${repository}`} target={{ workspaceId, repository }} projectId={projectId} open={open} center={center} referenceChanged={referenceChanged} beforeOperation={beforeOperation} active={active} request={!repository ? request : null} requestHandled={requestHandled}>
+    {expanded && (repositories?.length ? <Repository key={`${workspaceId}:${repository}`} target={{ workspaceId, repository }} projectId={projectId} open={open} center={center} referenceChanged={referenceChanged} beforeOperation={beforeOperation} startOperation={startOperation} active={active} request={!repository ? request : null} requestHandled={requestHandled}>
       {repositories.length > 1 && <div className="git-repository-select"><SettingsSelect label="Репозиторий" value={repository} allowDefault={false} change={value => setRepository(value ?? "")} choices={repositories.map(path => ({ value: path, label: path || "." }))} /></div>}
     </Repository> : <>{message}{center && createPortal(message, center)}</>)}
   </section>;

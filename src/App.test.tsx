@@ -56,6 +56,50 @@ function fixture(): Snapshot {
   };
 }
 
+test("PostgreSQL открывает таблицу в рабочей вкладке и запрашивает следующую страницу", async () => {
+  const saved = fixture();
+  const profile = { id: "db", name: "Локальная БД", host: "localhost", port: 5432, database: "app", username: "reader", tls: false, caPem: "", rememberPassword: false };
+  let profiles: typeof profile[] = [];
+  vi.mocked(invoke).mockImplementation(async (command, args: any) => {
+    if (command === "snapshot") return structuredClone(saved);
+    if (command === "save_view") { saved.view = structuredClone(args.view); return; }
+    if (command === "list_database_profiles") return profiles;
+    if (command === "test_database_connection") return;
+    if (command === "save_database_profile") { profiles = [profile]; return profile; }
+    if (command === "read_database_catalog") return [{ schema: "public", name: "orders", kind: "r" }];
+    if (command === "read_database_rows") return {
+      columns: ["id"], rows: [[args.request.offset ? "101" : "1"]], elapsedMs: 4, hasMore: !args.request.offset,
+    };
+    if (["list_directory", "list_file_drafts", "executor_availability"].includes(command)) return [];
+    throw new Error(command);
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Базы данных" }));
+  await screen.findByText("Добавьте подключение к PostgreSQL.");
+  fireEvent.click(screen.getByRole("button", { name: "Добавить подключение" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Новое подключение PostgreSQL" }));
+  fireEvent.change(dialog.getByLabelText("Название"), { target: { value: profile.name } });
+  fireEvent.change(dialog.getByLabelText("База данных"), { target: { value: profile.database } });
+  fireEvent.change(dialog.getByLabelText("Пользователь"), { target: { value: profile.username } });
+  const tls = dialog.getByRole("switch", { name: "TLS с проверкой сертификата" });
+  fireEvent.click(tls);
+  expect(tls.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(dialog.getByRole("button", { name: "Проверить подключение" }));
+  await dialog.findByText("Подключение работает");
+  fireEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+  fireEvent.click(await screen.findByRole("button", { name: profile.name }));
+  fireEvent.click(await screen.findByRole("button", { name: "public" }));
+  fireEvent.doubleClick(screen.getByRole("button", { name: "orders" }));
+  await screen.findByRole("table", { name: "Результат" });
+  expect(screen.getByRole("tab", { name: "orders" }).getAttribute("aria-selected")).toBe("true");
+  expect(saved.view.activeTabs.w1).toMatch(/^database:/);
+  fireEvent.click(screen.getByRole("button", { name: "Следующая страница" }));
+  await screen.findByRole("button", { name: "101" });
+  expect(invoke).toHaveBeenCalledWith("read_database_rows", {
+    projectId: "p1", profileId: "db", request: expect.objectContaining({ schema: "public", relation: "orders", offset: 1 }),
+  });
+});
+
 test("название проекта в верхней панели открывает список и позволяет переключить проект", async () => {
   const saved = fixture();
   vi.mocked(invoke).mockImplementation(async (command, args: any) => {
@@ -69,6 +113,7 @@ test("название проекта в верхней панели откры�
   expect(trigger.textContent).toBe("Первый");
   fireEvent.click(trigger);
   const catalog = within(screen.getByRole("dialog", { name: "Все проекты" }));
+  expect(document.activeElement).toBe(catalog.getByRole("textbox", { name: "Найти проект или рабочее пространство" }));
   expect(catalog.getByRole("button", { name: /^Первый/ })).toBeTruthy();
   fireEvent.click(catalog.getByRole("button", { name: /^Второй/ }));
   await waitFor(() => expect(saved.view.projectId).toBe("p2"));
@@ -353,23 +398,27 @@ test.each(["session", "terminal"] as const)("готовая вкладка вы�
   });
   render(<App />);
   const overview = within(await screen.findByRole("complementary", { name: "Обзор проектов" }));
-  const entry = () => overview.getByRole("button", { name: /^Исправление/ });
+  const project = within(overview.getByRole("article", { name: "Проект Первый" }));
+  const entry = () => project.getByRole("button", { name: /^Исправление/ });
+  const results = () => overview.queryByRole("region", { name: "Новые результаты" });
   const tab = () => screen.getByRole("tab", { name: /^Исправление/ });
   const unread = () => tab().querySelector(".ide-tab-completion");
   const ready = kind === "session" ? "completed" : "ready";
   async function status(state: string, label: string) {
     activity.state = state;
     await act(async () => { fireEvent(window, new Event("focus")); });
-    await overview.findByText(label, { exact: true });
+    await project.findByText(label, { exact: true });
   }
 
   expect(unread()).toBeNull();
   await status("running", "Работает");
   await status(ready, "Готов");
   expect(unread()).toBeTruthy();
+  expect(results()).toBeTruthy();
   expect(entry().getAttribute("aria-description")).toBe("Результат не просмотрен");
   fireEvent.click(tab());
   await waitFor(() => expect(unread()).toBeNull());
+  expect(results()).toBeNull();
   expect(entry().getAttribute("aria-description")).toBeNull();
 
   await status("running", "Работает");
@@ -381,8 +430,10 @@ test.each(["session", "terminal"] as const)("готовая вкладка вы�
   await status("waiting", "Ждёт ответа");
   await status(ready, "Готов");
   expect(unread()).toBeTruthy();
-  fireEvent.click(entry());
+  fireEvent.click(within(overview.getByRole("region", { name: "Новые результаты" })).getByRole("button", { name: /Исправление.*Первый › Основное/ }));
   await waitFor(() => expect(unread()).toBeNull());
+  expect(tab().getAttribute("aria-selected")).toBe("true");
+  expect(results()).toBeNull();
   expect(entry().getAttribute("aria-description")).toBeNull();
 });
 
@@ -458,6 +509,39 @@ test.each(["session", "terminal"] as const)("корзинка в обзоре п
     : { id, workspaceId: "w1", replacementId: undefined, confirmed: true });
   expect(screen.queryByRole("tab", { name: title })).toBeNull();
   expect(overview.getByRole("button", { name: kind === "session" ? /^Терминал t1/ : /^Исправление/ })).toBeTruthy();
+});
+
+test("в обзоре можно удалить пространство, которое Git не создал", async () => {
+  const saved = fixture();
+  const target = Object.assign(saved.workspaces[1], {
+    projectId: "p1", name: "main", kind: "worktree", operationState: "error", operationError: "fatal: a branch named 'main' already exists",
+  });
+  const expected: DeletionCheck = { workspaceId: target.id, path: target.path, kind: "worktree", pathExists: false, registered: false, branch: null, head: null, drafts: [], changes: "", unmerged: "" };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === "snapshot") return structuredClone(saved);
+    if (["list_directory", "list_file_drafts"].includes(command)) return [];
+    if (command === "inspect_workspace_deletion") return expected;
+    if (command === "delete_workspace") { target.deleted = true; return; }
+    throw new Error(command);
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Обзор проектов" }));
+  const overview = within(screen.getByRole("complementary", { name: "Обзор проектов" }));
+  const space = within(overview.getByRole("region", { name: "Пространство main" }));
+  expect(space.getByText(target.operationError)).toBeTruthy();
+  const trash = space.getByRole("button", { name: "Удалить пространство main" });
+  fireEvent.click(trash);
+  const confirmation = () => within(screen.getByRole("dialog", { name: "Удаление пространства" }));
+  await confirmation().findByText(/будет убрана только запись пространства/);
+  expect(invoke).toHaveBeenCalledWith("inspect_workspace_deletion", { workspaceId: target.id });
+  fireEvent.click(confirmation().getByRole("button", { name: "Отмена" }));
+  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "delete_workspace")).toBe(false);
+  fireEvent.click(trash);
+  await confirmation().findByText(/будет убрана только запись пространства/);
+  fireEvent.click(confirmation().getByRole("button", { name: "Удалить пространство" }));
+  await waitFor(() => expect(overview.queryByRole("region", { name: "Пространство main" })).toBeNull());
+  expect(invoke).toHaveBeenCalledWith("delete_workspace", { expected, confirmed: true, discardWork: false });
+  expect(overview.getByRole("region", { name: "Пространство Основное" })).toBeTruthy();
 });
 
 test.each([true, false])("корзинка удаляет выбранное или соседнее пространство и обновляет вкладки: %s", async selected => {
@@ -824,6 +908,42 @@ test("переключение, вкладки и ширина восстана�
   expect(saved.sessions[0].state).toBe("running");
 });
 
+test.each([
+  { delay: 500, fails: false },
+  { delay: 700, fails: false },
+  { delay: 500, fails: true },
+])("индикатор сохранения вида через $delay мс при ошибке $fails", async ({ delay, fails }) => {
+  const saved = fixture();
+  saved.sessions[0].state = "completed";
+  saved.view.tabs.push({ id: "overview:w1", workspaceId: "w1", sessionId: null });
+  let finish!: () => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === "snapshot") return saved;
+    if (command === "save_view") return new Promise<void>((resolve, reject) => {
+      finish = () => fails ? reject(new Error("запись недоступна")) : resolve();
+    });
+    if (["list_directory", "list_file_drafts", "executor_availability"].includes(command)) return [];
+    throw new Error(command);
+  });
+  render(<App />);
+  const tab = await screen.findByRole<HTMLButtonElement>("tab", { name: "Обзор" });
+  const status = within(screen.getByRole("contentinfo")).getByRole("status");
+  vi.useFakeTimers();
+  fireEvent.click(tab);
+  expect(tab.disabled).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1); });
+  expect(status.textContent).toBe("");
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(status.textContent).toBe(delay === 700 ? "Сохранение состояния…" : "");
+  await act(async () => finish());
+  expect(tab.disabled).toBe(false);
+  expect(tab.getAttribute("aria-selected")).toBe(String(!fails));
+  expect(status.textContent).toBe(fails ? "Не сохранено" : "");
+  if (fails) expect(screen.getByRole("alert").textContent).toContain("запись недоступна");
+  await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+  expect(screen.queryByText("Сохранение состояния…")).toBeNull();
+});
+
 test("перетаскивание с дробными координатами сохраняет целую ширину и восстанавливает её", async () => {
   const saved = fixture();
   vi.mocked(invoke).mockImplementation(async (command, args: any) => {
@@ -950,10 +1070,11 @@ test("ошибка добавления выбранной папки остаё
 test.each(["верхняя панель", "каталог", "карточка проекта"])("%s: создание пространства сразу открывает его и сохраняет прежние вкладки", async entry => {
   const saved = fixture();
   saved.projects[0].kind = "repository";
-  const created = { ...saved.workspaces[0], id: "w3", name: "Задача", kind: "worktree", path: "/first-task", sourceRef: "main", gitRef: "feature" };
+  saved.workspaces[0].gitRef = "fix/delivery";
+  const created = { ...saved.workspaces[0], id: "w3", name: "Задача", kind: "worktree", path: "/first-task", sourceRef: "fix/delivery", gitRef: "feature" };
   let finish: (() => void) | undefined;
   vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === "project_branches") return ["main"];
+    if (command === "project_branches") return ["main", "fix/delivery"].map(name => ({ name, localName: name, checkedOut: name === "fix/delivery" }));
     if (command === "list_directory") return [];
     if (command === "list_file_drafts") return [];
     if (command === "snapshot") return structuredClone(saved);
@@ -969,12 +1090,12 @@ test.each(["верхняя панель", "каталог", "карточка п
   expect(dialog.getByText("Первый")).toBeTruthy();
   expect(screen.queryByRole("dialog", { name: "Управление пространствами" })).toBeNull();
   expect((dialog.getByRole("button", { name: "Создать пространство" }) as HTMLButtonElement).disabled).toBe(true);
+  await waitFor(() => expect((dialog.getByLabelText("Исходная ветка или коммит") as HTMLInputElement).value).toBe("fix/delivery"));
   fireEvent.change(screen.getByLabelText("Название пространства"), { target: { value: "Задача" } });
-  fireEvent.change(screen.getByLabelText("Исходная ветка или коммит"), { target: { value: "main" } });
   fireEvent.change(screen.getByLabelText(/Новая ветка/), { target: { value: "feature" } });
   fireEvent.click(dialog.getByRole("button", { name: "Создать пространство" }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("create_worktree", {
-    request: { projectId: "p1", name: "Задача", sourceRef: "main", branch: "feature" },
+    request: { projectId: "p1", name: "Задача", sourceRef: "fix/delivery", branch: "feature" },
   }));
   expect((dialog.getByRole("button", { name: "Создание пространства…" }) as HTMLButtonElement).disabled).toBe(true);
   expect(saved.view.workspaceId).toBe("w1");
@@ -993,6 +1114,24 @@ test.each(["верхняя панель", "каталог", "карточка п
   chooseProject(/^Второй/);
   await screen.findByRole("heading", { name: "Второй" });
   expect(saved.view.projectId).toBe("p2");
+});
+
+test("при создании пространства в другом проекте используется его список веток", async () => {
+  const saved = fixture();
+  saved.projects[1].kind = "repository";
+  saved.workspaces[0].gitRef = "fix/delivery";
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "snapshot") return structuredClone(saved);
+    if (command === "project_branches" && (args as { projectId: string }).projectId === "p2") return ["main", "fix/delivery"].map(name => ({ name, localName: name, checkedOut: name === "main" }));
+    if (["list_directory", "list_file_drafts"].includes(command)) return [];
+  });
+  render(<App />);
+  await screen.findByRole("heading", { name: "Первый" });
+  const projects = openProjects();
+  fireEvent.click(projects.getByRole("button", { name: "Пространства: Второй" }));
+  fireEvent.click(within(projects.getByRole("navigation", { name: "Пространства проекта Второй" })).getByRole("button", { name: "Новое пространство" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Новое пространство" }));
+  await waitFor(() => expect((dialog.getByLabelText("Исходная ветка или коммит") as HTMLInputElement).value).toBe("main"));
 });
 
 test("общая папка открывается без общей ветки и сохраняет собственный контекст", async () => {
@@ -1022,7 +1161,7 @@ test.each(["верхняя панель", "каталог", "карточка п
   const saved = fixture();
   saved.projects[0].kind = "repository";
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === "project_branches") return ["main"];
+    if (command === "project_branches") return [{ name: "main", localName: "main", checkedOut: true }];
     if (command === "snapshot") return structuredClone(saved);
     if (["list_directory", "list_file_drafts"].includes(command)) return [];
   });
@@ -1120,7 +1259,7 @@ test.each([
   if (gitRef && gitRef !== reference) expect(option.textContent).not.toContain(gitRef);
 });
 
-function mockHeaderGit(remotes = ["origin"], upstream: string | null = "origin/main") {
+function mockHeaderGit(remotes = ["origin"], upstream: string | null = "origin/main", gitAction?: () => Promise<string>) {
   const saved = fixture();
   saved.sessions = [];
   saved.workspaces[0].gitRef = "main";
@@ -1133,7 +1272,7 @@ function mockHeaderGit(remotes = ["origin"], upstream: string | null = "origin/m
     if (command === "git_status") return { reference: args.target.repository ? "nested-branch" : reference, changes: [], remotes, upstream, ahead: 0, behind: 0, operation: null };
     if (command === "git_branches") return ["main", "feature/new"].map(name => ({ name, reference: `refs/heads/${name}`, kind: "local", current: reference === name, upstream: null }));
     if (command === "git_history") return { commits: [], hasMore: false };
-    if (command === "git_action") { if (args.action.kind === "switch") reference = "feature/new"; return "Готово"; }
+    if (command === "git_action") { if (args.action.kind === "switch") reference = "feature/new"; return gitAction?.() ?? "Готово"; }
     throw new Error(command);
   });
 }
@@ -1144,6 +1283,33 @@ async function headerGitAction(label: string) {
   fireEvent.click(screen.getByRole("menuitem", { name: label }));
 }
 
+test.each([
+  { message: "Ветка актуальна", error: null },
+  { message: "Ошибка Git · Обновление ветки", error: "Ветки разошлись" },
+])("показывает ход и результат обновления ветки после закрытия панели: $message", async ({ message, error }) => {
+  const pending = "Обновление ветки…";
+  let finish!: () => void;
+  mockHeaderGit(undefined, undefined, () => new Promise((resolve, reject) => {
+    finish = () => error ? reject(new Error(error)) : resolve("");
+  }));
+  render(<App />);
+  await headerGitAction("Обновить ветку");
+  const footer = within(screen.getByRole("contentinfo"));
+  await footer.findByText(pending);
+  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  expect(screen.queryByRole("combobox", { name: "Текущая ветка" })).toBeNull();
+  expect(footer.getByText(pending)).toBeTruthy();
+
+  vi.useFakeTimers();
+  await act(async () => finish());
+  expect(footer.queryByText(pending)).toBeNull();
+  const notification = footer.getByText(message).parentElement!;
+  expect(notification.getAttribute("data-phase")).toBe(error ? "error" : "success");
+  if (error) expect(notification.title).toContain(error);
+  await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
+  expect(footer.queryByText(message)).toBeNull();
+});
+
 test("клик по ветке в хедере открывает изменения, контекстное меню — историю текущей ветки", async () => {
   mockHeaderGit();
   render(<App />);
@@ -1153,13 +1319,14 @@ test("клик по ветке в хедере открывает изменен
   await screen.findByRole("button", { name: "Посмотреть историю" });
   branch.focus();
   fireEvent.keyDown(branch, { key: "F10", shiftKey: true });
+  expect(screen.queryByRole("menuitem", { name: "Получить изменения" })).toBeNull();
   fireEvent.click(screen.getByRole("menuitem", { name: "История ветки" }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("git_history", { target: { workspaceId: "w1", repository: "" }, options: { reference: "refs/heads/main", query: "", author: "", offset: 0 } }));
   await headerGitAction("Изменения и коммит");
   await screen.findByRole("button", { name: "Посмотреть историю" });
 });
 
-test.each(["fetch", "pull", "push"] as const)("меню ветки в хедере выполняет %s в корневом репозитории после выбора вложенного", async kind => {
+test.each(["pull", "push"] as const)("меню ветки в хедере выполняет %s в корневом репозитории после выбора вложенного", async kind => {
   mockHeaderGit();
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: "Изменения Git" }));
@@ -1168,7 +1335,7 @@ test.each(["fetch", "pull", "push"] as const)("меню ветки в хедер
   await waitFor(() => expect(screen.getByRole("combobox", { name: "Текущая ветка" }).textContent).toBe("main"));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("git_status", { target: { workspaceId: "w1", repository: "nested" } }));
   fireEvent.click(screen.getByRole("button", { name: "Проект" }));
-  await headerGitAction({ fetch: "Получить изменения", pull: "Обновить ветку", push: "Отправить коммиты" }[kind]);
+  await headerGitAction({ pull: "Обновить ветку", push: "Отправить коммиты" }[kind]);
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("git_action", { target: { workspaceId: "w1", repository: "" }, action: { kind, ...(kind === "push" ? { remote: null, force: false } : {}) } }));
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "git_action")).toHaveLength(1);
 });
@@ -1245,7 +1412,7 @@ test("дерево восстанавливает раскрытые папки 
 });
 
 test.each([
-  [[], null, "Получить изменения", "Не настроен удалённый репозиторий."],
+  [[], null, "Обновить ветку", "Не настроен удалённый репозиторий."],
   [["origin"], null, "Обновить ветку", "Для текущей ветки не настроена отслеживаемая удалённая ветка."],
 ] as const)("сетевые действия из хедера объясняют отсутствие настроек: %s %s", async (remotes, upstream, action, message) => {
   mockHeaderGit([...remotes], upstream);
@@ -1640,7 +1807,7 @@ test("каталог ищет пространства и ветки, фильт
   await screen.findByRole("heading", { name: "Первый" });
   fireEvent.keyDown(window, { key: "k", metaKey: true });
   const search = await screen.findByRole("textbox", { name: "Найти проект или рабочее пространство" });
-  await waitFor(() => expect(document.activeElement).toBe(search));
+  expect(document.activeElement).toBe(search);
   fireEvent.change(search, { target: { value: "FEATURE/DESIGN" } });
   expect(screen.queryByRole("button", { name: /^Первый/ })).toBeNull();
   expect(screen.getByRole("button", { name: /^Второй/ })).toBeTruthy();

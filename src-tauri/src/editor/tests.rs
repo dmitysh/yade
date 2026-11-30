@@ -274,6 +274,7 @@ fn tree_and_search_open_the_selected_worktree() {
                 path: temp.path().join(name).to_str().unwrap().into(),
                 source_ref: "main".into(),
                 branch: Some(name.into()),
+                use_existing_branch: false,
             },
         )
         .unwrap();

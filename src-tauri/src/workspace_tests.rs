@@ -57,6 +57,7 @@ fn worktree(core: &Mutex<Core>, temp: &Path, project: &str, name: &str) -> crate
             path: temp.join(name).to_str().unwrap().into(),
             source_ref: "main".into(),
             branch: Some(name.into()),
+            use_existing_branch: false,
         },
     )
     .unwrap()
@@ -237,9 +238,21 @@ fn project_branches_include_local_and_remote_branches_without_symbolic_refs_or_t
         .store
         .register_folder("Другой", &second, None)
         .unwrap();
+    let branches = crate::workspaces::project_branches(&core, &project_id).unwrap();
     assert_eq!(
-        crate::workspaces::project_branches(&core, &project_id).unwrap(),
-        ["feature/payment", "main", "origin/release"]
+        branches
+            .iter()
+            .map(|branch| (
+                branch.name.as_str(),
+                branch.local_name.as_deref(),
+                branch.checked_out
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("feature/payment", Some("feature/payment"), false),
+            ("main", Some("main"), true),
+            ("origin/release", None, false),
+        ]
     );
     let copy = create_worktree(
         &core,
@@ -249,6 +262,7 @@ fn project_branches_include_local_and_remote_branches_without_symbolic_refs_or_t
             path: temp.path().join("remote-copy").to_str().unwrap().into(),
             source_ref: "origin/release".into(),
             branch: None,
+            use_existing_branch: false,
         },
     )
     .unwrap();
@@ -258,6 +272,51 @@ fn project_branches_include_local_and_remote_branches_without_symbolic_refs_or_t
     );
     assert_eq!(copy.git_ref.as_deref(), Some("Из-удалённой-ветки"));
     assert!(crate::workspaces::project_branches(&core, "unknown-project").is_err());
+}
+
+#[test]
+fn worktree_uses_an_existing_local_branch_only_when_free() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, project_id) = repository_core(temp.path());
+    let repo = temp.path().join("repo");
+    git(&repo, &["branch", "release"]).unwrap();
+    let path = temp.path().join("copy");
+    let mut request = NewWorktree {
+        project_id,
+        name: "Копия".into(),
+        path: path.to_str().unwrap().into(),
+        source_ref: "release".into(),
+        branch: None,
+        use_existing_branch: true,
+    };
+    let workspace = create_worktree(&core, &request).unwrap();
+    assert_eq!(workspace.git_ref.as_deref(), Some("release"));
+    assert_eq!(workspace.source_ref, workspace.source_commit);
+    assert_eq!(
+        git(&path, &["symbolic-ref", "HEAD"]).unwrap().trim(),
+        "refs/heads/release"
+    );
+
+    git(
+        &path,
+        &["commit", "--allow-empty", "-m", "Изменения в release"],
+    )
+    .unwrap();
+    assert!(crate::workspaces::inspect_deletion(&core, &workspace.id)
+        .unwrap()
+        .unmerged
+        .contains("Изменения в release"));
+
+    let occupied_path = temp.path().join("occupied");
+    request.path = occupied_path.to_str().unwrap().into();
+    assert!(create_worktree(&core, &request)
+        .unwrap_err()
+        .contains("она уже открыта в другой рабочей копии"));
+    assert!(!occupied_path.exists());
+    assert_eq!(
+        git(&repo, &["branch", "--show-current"]).unwrap().trim(),
+        "main"
+    );
 }
 
 #[test]
@@ -272,6 +331,7 @@ fn duplicate_path_after_failed_creation_returns_an_actionable_error_without_chan
         path: path.to_str().unwrap().into(),
         source_ref: "missing-branch".into(),
         branch: None,
+        use_existing_branch: false,
     };
     assert!(create_worktree(&core, &request).is_err());
     let before = core.lock().unwrap().store.snapshot().unwrap();
@@ -360,6 +420,7 @@ fn worktrees_from_branch_and_commit_are_independent_and_errors_are_recorded() {
         path: temp.path().join("branch copy").to_str().unwrap().into(),
         source_ref: "main".into(),
         branch: Some("feature".into()),
+        use_existing_branch: false,
     };
     let first = create_worktree(&core, &request).unwrap();
     assert_eq!(first.operation_state, "ready");
@@ -427,6 +488,7 @@ fn invalid_or_existing_new_branch_never_creates_a_detached_worktree() {
             path: path.to_str().unwrap().into(),
             source_ref: "main".into(),
             branch: branch.map(str::to_string),
+            use_existing_branch: false,
         };
         assert!(create_worktree(&core, &request).is_err());
         assert!(!path.exists());
@@ -518,6 +580,7 @@ fn preparation_runs_only_when_configured_and_preserves_failed_worktree_and_outpu
                 path: temp.path().join(name).to_str().unwrap().into(),
                 source_ref: "main".into(),
                 branch: None,
+                use_existing_branch: false,
             },
         )
         .unwrap();
@@ -614,6 +677,7 @@ fn preparation_streams_output_while_core_remains_available() {
             path: temp.path().join("worktree").to_str().unwrap().into(),
             source_ref: "main".into(),
             branch: None,
+            use_existing_branch: false,
         },
     )
     .unwrap();
@@ -873,6 +937,7 @@ fn worktree_deletion_uses_saved_commit_after_source_branch_is_deleted_and_store_
                 path: temp.path().join("feature").to_str().unwrap().into(),
                 source_ref: "base".into(),
                 branch: Some("feature".into()),
+                use_existing_branch: false,
             },
         )
         .unwrap();
@@ -990,6 +1055,7 @@ fn deletion_never_removes_a_replacement_repository_or_unregistered_files() {
         path: temp.path().join("failed").to_str().unwrap().into(),
         source_ref: "missing".into(),
         branch: None,
+        use_existing_branch: false,
     };
     assert!(create_worktree(&core, &request).is_err());
     std::fs::create_dir(&request.path).unwrap();

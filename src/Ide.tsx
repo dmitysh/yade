@@ -9,6 +9,7 @@ export function Icon({ name }: { name: string }) {
     git: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="5" r="2" /><path d="M6 7v10M18 7c0 7-12 3-12 10" /></>,
     commit: <><circle cx="12" cy="12" r="4" /><path d="M3 12h5m8 0h5" /></>,
     terminal: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3m6 0h4" /></>,
+    database: <><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" /></>,
     prompt: <path d="m4 5 6 7-6 7m10 0h7" />,
     "arrow-right": <path d="M4 12h16m-6-6 6 6-6 6" />,
     "arrow-left": <path d="M20 12H4m6-6-6 6 6 6" />,
@@ -86,12 +87,12 @@ export function Splitter({ label, vertical = false, reverse = vertical, value, c
     }} />;
 }
 
-const initialLayout = { left: "project" as "project" | "git" | null, overviewOpen: false, selected: {} as Record<string, string> };
+const initialLayout = { left: "project" as "project" | "git" | "database" | null, overviewOpen: false, selected: {} as Record<string, string> };
 export function useIdeLayout() {
   const [layout, setLayout] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("yade.ide.layout") ?? "null");
-      if (!saved || !["project", "git", null].includes(saved.left)
+      if (!saved || !["project", "git", "database", null].includes(saved.left)
         || !saved.selected || typeof saved.selected !== "object" || Array.isArray(saved.selected) || !Object.values(saved.selected).every(value => typeof value === "string")) return initialLayout;
       return { left: saved.left, overviewOpen: saved.overviewOpen === true, selected: saved.selected } as typeof initialLayout;
     } catch { return initialLayout; }
@@ -104,14 +105,15 @@ export function useIdeLayout() {
   return { layout, setLayout, layoutError };
 }
 
-export function IdeDialog({ title, close, children, className = "", anchor, titleDetail, dismissOutside = false }: {
+export function IdeDialog({ title, close, children, className = "", anchor, titleDetail, dismissOutside = false, initialFocus }: {
   title: string; close: () => void; children: ReactNode; className?: string; anchor?: { left: number; top: number; bottom: number };
-  titleDetail?: string; dismissOutside?: boolean;
+  titleDetail?: string; dismissOutside?: boolean; initialFocus?: string;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const root = dialog.current!;
     root.showModal();
+    root.querySelector<HTMLElement>(initialFocus ?? ":is(input, textarea):read-write:enabled:not([hidden], [hidden] *)")?.focus();
     if (!anchor) return;
     const bounds = root.getBoundingClientRect();
     const scale = parseFloat(getComputedStyle(root).getPropertyValue("--appearance-scale")) || 1;
@@ -119,7 +121,7 @@ export function IdeDialog({ title, close, children, className = "", anchor, titl
     root.style.margin = "0";
     root.style.left = `${Math.max(8, Math.min(anchor.left, window.innerWidth - bounds.width - 8)) / scale}px`;
     root.style.top = `${Math.max(8, Math.min(top, window.innerHeight - bounds.height - 8)) / scale}px`;
-  }, [anchor]);
+  }, [anchor, initialFocus]);
   return <dialog className={`ide-dialog ${className}`} ref={dialog} aria-label={title} onPointerDown={event => {
     if ((anchor || dismissOutside) && event.target === event.currentTarget) close();
   }} onCancel={event => { event.preventDefault(); close(); }}>

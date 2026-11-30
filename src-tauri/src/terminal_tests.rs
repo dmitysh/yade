@@ -480,6 +480,40 @@ fn zsh_primary_prompt_does_not_leak_after_the_editor_ready_marker() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn zsh_and_child_processes_can_read_input_during_startup() {
+    let (temp, core, workspace) = fixture();
+    std::fs::write(
+        temp.path().join(".zshrc"),
+        r#"printf 'Update? [Y/n] '
+read -r -k 1 answer
+printf '\nstartup-answer:%s\n' "$answer"
+/bin/sh -c 'printf "Name: "; IFS= read -r name; printf "startup-name:%s\n" "$name"'
+"#,
+    )
+    .unwrap();
+    let mut command = CommandBuilder::new("/bin/zsh");
+    command.args(["-l", "-i"]);
+    command.env("HOME", temp.path());
+    command.env("ZDOTDIR", temp.path());
+    let info = terminal::start_command(&core, &workspace, command, terminal::size(80, 24).unwrap())
+        .unwrap();
+    let marker = format!("{};B\x07", info.shell_token.as_ref().unwrap());
+    until(&core, &workspace, &info.id, "Update? [Y/n] ");
+    let frame = terminal::read(&core, &workspace, &info.id).unwrap();
+    assert!(!frame.shell_started);
+
+    terminal::write(&core, &workspace, &info.id, "n").unwrap();
+    let output = until(&core, &workspace, &info.id, "Name: ");
+    assert!(output.contains("startup-answer:n"));
+    terminal::write(&core, &workspace, &info.id, "test user\r").unwrap();
+    let output = until(&core, &workspace, &info.id, &marker);
+    assert!(output.contains("startup-name:test user"));
+    terminal::write(&core, &workspace, &info.id, "exit 0\n").unwrap();
+    finished(&core, &workspace, &info.id);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn zsh_disabled_startup_files_preserve_the_users_configuration_directory() {
     assert_zsh_ready_without_editor(".zshenv", "unsetopt rcs\n");
 }

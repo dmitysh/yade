@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { shellPaths, usePathPaste } from "./clipboardPaths";
 import { TerminalCommand, TerminalPrompt, type TerminalLocation } from "./TerminalPrompt";
 import type { ShellEditor } from "./terminalShell";
 
@@ -10,6 +11,7 @@ export default function TerminalInput({ workspaceId, id, cwd, home, branch, acti
   searchHistory: (draft: string) => Promise<boolean>;
 } & TerminalLocation) {
   const input = useRef<HTMLTextAreaElement>(null);
+  usePathPaste(input, shellPaths);
   const highlight = useRef<HTMLPreElement>(null);
   const [text, setText] = useState("");
   const [suggestion, setSuggestion] = useState("");

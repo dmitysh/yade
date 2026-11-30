@@ -46,15 +46,26 @@ pub fn git(path: &Path, args: &[&str]) -> Result<String> {
 pub(crate) fn git_output(output: std::process::Output) -> Result<String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if let Some(message) = stderr.trim().strip_prefix("fatal: '") {
+        if let Some(message) = stderr
+            .trim()
+            .lines()
+            .last()
+            .and_then(|line| line.strip_prefix("fatal: '"))
+        {
             if let Some((branch, path)) = message
                 .split_once("' is already used by worktree at '")
                 .or_else(|| message.split_once("' is already checked out at '"))
                 .and_then(|(branch, path)| path.strip_suffix('\'').map(|path| (branch, path)))
             {
-                return Err(format!(
-                    "Не удалось переключиться на ветку «{branch}»: она уже открыта в другой рабочей копии: {path}."
-                ));
+                let action = if stderr
+                    .lines()
+                    .any(|line| line.starts_with("Preparing worktree "))
+                {
+                    "создать рабочее дерево для ветки"
+                } else {
+                    "переключиться на ветку"
+                };
+                return Err(format!("Не удалось {action} «{branch}»: она уже открыта в другой рабочей копии: {path}."));
             }
         }
         return Err(format!(
@@ -117,7 +128,15 @@ pub fn snapshot(core: &Mutex<Core>) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
-pub fn project_branches(core: &Mutex<Core>, project_id: &str) -> Result<Vec<String>> {
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBranch {
+    pub name: String,
+    pub local_name: Option<String>,
+    pub checked_out: bool,
+}
+
+pub fn project_branches(core: &Mutex<Core>, project_id: &str) -> Result<Vec<ProjectBranch>> {
     let path = core
         .lock()
         .map_err(|e| e.to_string())?
@@ -133,16 +152,26 @@ pub fn project_branches(core: &Mutex<Core>, project_id: &str) -> Result<Vec<Stri
         &[
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname:short)%00%(symref)",
+            "--format=%(refname:short)%00%(refname)%00%(symref)%00%(worktreepath)%00",
             "refs/heads",
             "refs/remotes",
         ],
     )?;
     Ok(output
-        .lines()
-        .filter_map(|line| {
-            let (name, symbolic) = line.split_once('\0')?;
-            symbolic.is_empty().then(|| name.to_string())
+        .split_terminator("\0\n")
+        .filter_map(|record| {
+            let mut fields = record.splitn(4, '\0');
+            let (name, reference, symbolic, worktree_path) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            symbolic.is_empty().then(|| ProjectBranch {
+                name: name.into(),
+                local_name: reference.strip_prefix("refs/heads/").map(str::to_string),
+                checked_out: !worktree_path.is_empty(),
+            })
         })
         .collect())
 }
@@ -193,25 +222,43 @@ pub fn create_worktree(core: &Mutex<Core>, request: &NewWorktree) -> Result<Work
     };
     let result = (|| {
         let repository = Path::new(&project.path);
+        let branch = if request.use_existing_branch {
+            request.source_ref.as_str()
+        } else {
+            request.branch.as_deref().unwrap_or(request.name.trim())
+        };
+        if branch.starts_with('-') || branch.is_empty() {
+            return Err("недопустимое имя ветки".into());
+        }
+        git(repository, &["check-ref-format", "--branch", branch])?;
+        let local_ref = request
+            .use_existing_branch
+            .then(|| format!("refs/heads/{branch}"));
+        let source = local_ref.as_deref().unwrap_or(&request.source_ref);
         let commit = git(
             repository,
             &[
                 "rev-parse",
                 "--verify",
                 "--end-of-options",
-                &format!("{}^{{commit}}", request.source_ref),
+                &format!("{source}^{{commit}}"),
             ],
         )?;
-        let reference = git(
-            repository,
-            &[
-                "rev-parse",
-                "--symbolic-full-name",
-                "--verify",
-                "--end-of-options",
-                &request.source_ref,
-            ],
-        )?;
+        let reference = if request.use_existing_branch {
+            // Эта ветка будет двигаться вместе с рабочим деревом; исходная точка должна остаться прежней.
+            String::new()
+        } else {
+            git(
+                repository,
+                &[
+                    "rev-parse",
+                    "--symbolic-full-name",
+                    "--verify",
+                    "--end-of-options",
+                    source,
+                ],
+            )?
+        };
         let source_ref = if reference.trim().is_empty() {
             commit.trim()
         } else {
@@ -226,11 +273,17 @@ pub fn create_worktree(core: &Mutex<Core>, request: &NewWorktree) -> Result<Work
                 rusqlite::params![id, source_ref, commit.trim()],
             )
             .map_err(|e| e.to_string())?;
-        let branch = request.branch.as_deref().unwrap_or(request.name.trim());
-        if branch.starts_with('-') || branch.is_empty() {
-            return Err("недопустимое имя новой ветки".into());
+        if request.use_existing_branch {
+            git(
+                repository,
+                &["worktree", "add", "--no-guess-remote", "--", path, branch],
+            )?;
+            if git_ref(Path::new(path))? != branch {
+                git(repository, &["worktree", "remove", "--", path])?;
+                return Err("ветка изменилась во время создания рабочего дерева".into());
+            }
+            return Ok(branch.to_string());
         }
-        git(repository, &["check-ref-format", "--branch", branch])?;
         git(
             repository,
             &["worktree", "add", "-b", branch, "--", path, commit.trim()],

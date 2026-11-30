@@ -54,6 +54,22 @@ afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllGlobals(); localSto
 
 const info = { id: "t1", workspaceId: "w1", state: "running", exitCode: null, error: null };
 
+test("пути из буфера обмена вставляются в PTY одним блоком", async () => {
+  xterm.modes.bracketedPasteMode = true;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === "read_terminal") return { info, data: [], outputDone: false };
+    if (command === "wait_terminal") await new Promise(() => {});
+  });
+  const { container } = render(<TerminalPanel workspaceId="w1" id="t1" active />);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("wait_terminal", { workspaceId: "w1", id: "t1" }));
+  fireEvent(container.querySelector(".terminal-screen")!, new CustomEvent("yade-paste-paths", {
+    bubbles: true, detail: ["/tmp/тест", "/tmp/a b's", "/tmp/a\nb"],
+  }));
+  await waitFor(() => expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_terminal")).toEqual([
+    ["write_terminal", { workspaceId: "w1", id: "t1", data: "\x1b[200~/tmp/тест '/tmp/a b'\\''s' $'/tmp/a\\u000ab'\x1b[201~" }],
+  ]));
+});
+
 test.each([
   { state: "ready", bracketed: true },
   { state: "ready", bracketed: false },
@@ -111,14 +127,14 @@ test("для исполнителя повышается чувствитель�
   }
   expect(scroll(12)).toBe(1);
   xterm.modes.mouseTrackingMode = "vt200";
-  expect(scroll(12)).toBeCloseTo(8 / 0.3);
-  expect(scroll(-12)).toBeCloseTo(8 / 0.3);
-  expect(scroll(50)).toBe(8);
-  expect(scroll(-50)).toBe(8);
-  expect(scroll(3, WheelEvent.DOM_DELTA_LINE)).toBe(8);
-  expect(scroll(1, WheelEvent.DOM_DELTA_PAGE)).toBe(8);
+  expect(scroll(12)).toBeCloseTo(4 / 0.3);
+  expect(scroll(-12)).toBeCloseTo(4 / 0.3);
+  expect(scroll(50)).toBe(4);
+  expect(scroll(-50)).toBe(4);
+  expect(scroll(3, WheelEvent.DOM_DELTA_LINE)).toBe(4);
+  expect(scroll(1, WheelEvent.DOM_DELTA_PAGE)).toBe(4);
   xterm.modes.mouseTrackingMode = "none"; xterm.buffer.active.type = "alternate";
-  expect(scroll(12)).toBeCloseTo(8 / 0.3);
+  expect(scroll(12)).toBeCloseTo(4 / 0.3);
   xterm.buffer.active.type = "normal";
   expect(scroll(12)).toBe(1);
   xterm.modes.mouseTrackingMode = "x10";
@@ -175,7 +191,7 @@ test("распознанный исполнитель ускоряет прок�
       return (xterm.options as { scrollSensitivity: number }).scrollSensitivity;
     };
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(scroll()).toBe(8);
+    expect(scroll()).toBe(4);
     for (state of ["unknown", "completed"]) {
       await act(async () => { await vi.advanceTimersByTimeAsync(1); });
       expect(scroll()).toBe(1);

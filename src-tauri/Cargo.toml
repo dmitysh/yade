@@ -29,13 +29,19 @@ ignore = "0.4"
 regex = "1"
 lsp-server = "0.10"
 url = "2"
+futures-util = "0.3"
+native-tls = "0.2"
+postgres-native-tls = "0.5"
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+tokio-postgres = "0.7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility", "NSApplication", "NSResponder", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSArray", "NSData", "NSString"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNError", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }

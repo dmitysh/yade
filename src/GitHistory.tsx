@@ -10,21 +10,23 @@ import type { GitBranch, GitCommit, GitCommitDetails, GitHistory, GitStatus, Git
 export default function GitHistoryView({ target, status, branches, reference, revision, busy, active, compare, action, network }: {
   target: GitTarget; status: GitStatus; branches: GitBranch[]; reference: string; revision: number; busy: boolean; active: boolean;
   compare: (commit: string, path: string) => void; action: (kind: string, reference: string, title: string) => void;
-  network: (kind: "fetch" | "pull" | "push") => void;
+  network: (kind: "pull" | "push") => void;
 }) {
   const [query, setQuery] = useState("");
   const [author, setAuthor] = useState("");
   const [filter, setFilter] = useState(reference);
-  const [history, setHistory] = useState<GitHistory | null>(null);
+  const [loaded, setLoaded] = useState<{ key: string; history: GitHistory } | null>(null);
   const [selected, setSelected] = useState<GitCommit | null>(null);
   const [details, setDetails] = useState<GitCommitDetails | null>(null);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [more, setMore] = useState(false);
   const request = useRef(0);
   const [copied, setCopied] = useState(false);
   const [detailsWidth, setDetailsWidth] = useState(300);
   const search = useRef<HTMLInputElement>(null);
+  const key = JSON.stringify([target.workspaceId, target.repository, filter, query, author]);
+  const history = loaded?.history;
   useEffect(() => {
     if (!active) return;
     function keydown(event: KeyboardEvent) {
@@ -37,13 +39,22 @@ export default function GitHistoryView({ target, status, branches, reference, re
   useEffect(() => setFilter(reference), [reference]);
   useEffect(() => {
     const id = ++request.current;
-    setLoading(true); setError(""); setHistory(null); setSelected(null); setDetails(null);
-    const timer = setTimeout(() => {
-      invoke<GitHistory>("git_history", { target, options: { reference: filter || null, query, author, offset: 0 } }).then(value => {
+    setLoading(true); setError("");
+    const count = loaded?.key === key ? loaded.history.commits.length : 0;
+    const timer = setTimeout(async () => {
+      const read = (offset: number) => invoke<GitHistory>("git_history", { target, options: { reference: filter || null, query, author, offset } });
+      try {
+        let value = await read(0);
+        while (id === request.current && value.hasMore && value.commits.length && value.commits.length < count) {
+          const next = await read(value.commits.length);
+          value = { ...next, commits: [...value.commits, ...next.commits] };
+          if (!next.commits.length) break;
+        }
         if (id !== request.current) return;
-        setHistory(value); setSelected(value.commits[0] ?? null);
-      }).catch(reason => { if (id === request.current) setError(String(reason)); })
-        .finally(() => { if (id === request.current) setLoading(false); });
+        setLoaded({ key, history: value });
+        setSelected(current => value.commits.find(commit => commit.hash === current?.hash) ?? value.commits[0] ?? null);
+      } catch (reason) { if (id === request.current) setError(String(reason)); }
+      finally { if (id === request.current) setLoading(false); }
     }, 180);
     return () => { clearTimeout(timer); ++request.current; };
   }, [target.workspaceId, target.repository, filter, query, author, revision]);
@@ -56,12 +67,12 @@ export default function GitHistoryView({ target, status, branches, reference, re
     return () => { ignore = true; };
   }, [selected?.hash]);
   async function loadMore() {
-    if (!history || more) return;
+    if (!history || loaded?.key !== key || loading || more) return;
     const id = request.current;
     setMore(true);
     try {
       const next = await invoke<GitHistory>("git_history", { target, options: { reference: filter || null, query, author, offset: history.commits.length } });
-      if (id === request.current) setHistory({ ...next, commits: [...history.commits, ...next.commits] });
+      if (id === request.current) setLoaded({ key, history: { ...next, commits: [...history.commits, ...next.commits] } });
     } catch (reason) { if (id === request.current) setError(String(reason)); }
     finally { setMore(false); }
   }
@@ -74,15 +85,14 @@ export default function GitHistoryView({ target, status, branches, reference, re
         choices={branches.map(branch => ({ value: branch.reference, label: branch.name }))} />
       <label className="git-author-filter"><input aria-label="Автор коммитов" placeholder="Все авторы" value={author} onChange={event => setAuthor(event.target.value)} /></label>
       <span className="ide-toolbar-spacer" />
-      <button className="ide-icon-button" aria-label="Получить изменения" title="Получить изменения" disabled={busy || !status.remotes.length} onClick={() => network("fetch")}><Icon name="download" /></button>
       <button className="ide-icon-button" aria-label="Обновить ветку" title={`Обновить ветку${status.behind ? ` · ${status.behind}` : ""}`} disabled={busy || !status.upstream} onClick={() => network("pull")}><Icon name="refresh" /></button>
       <button className="ide-icon-button" aria-label="Отправить коммиты" title={`Отправить коммиты${status.ahead ? ` · ${status.ahead}` : ""}`} disabled={busy || !status.remotes.length} onClick={() => network("push")}><Icon name="send" /></button>
     </div>
     {error && <pre className="git-notice error" role="alert">{error}</pre>}
-    <div className="git-history-body">
+    <div className="git-history-body" aria-busy={loading}>
       <div className="git-log">
         <div className="git-log-header" style={{ paddingLeft: width + 12 }}><span>Сообщение</span><span>Автор</span><span>Хеш</span><span>Время</span></div>
-        {loading ? <p className="git-empty" role="status">Загрузка истории…</p> : !history?.commits.length ? <p className="git-empty">Коммиты не найдены</p> : <div className="git-log-rows" role="list" aria-label="Коммиты">
+        {!history && loading ? <p className="git-empty" role="status">Загрузка истории…</p> : !history?.commits.length ? <p className="git-empty">Коммиты не найдены</p> : <div className="git-log-rows" role="list" aria-label="Коммиты">
           {history.commits.map((commit, index) => <div role="listitem" key={commit.hash}><GitMenu label={`Действия коммита ${commit.hash.slice(0, 7)}`} disabled={busy || !active} items={[
             { label: "Скопировать хеш", icon: "copy", run: () => { void navigator.clipboard.writeText(commit.hash).catch(reason => setError(String(reason))); } },
             { label: "Применить коммит…", icon: "git", run: () => action("cherry_pick", commit.hash, "Применить коммит в текущей ветке?") },
@@ -103,7 +113,7 @@ export default function GitHistoryView({ target, status, branches, reference, re
             <span className="git-log-author" title={commit.email}>{commit.author}</span><code>{commit.hash.slice(0, 7)}</code><time dateTime={commit.time}>{new Date(commit.time).toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}</time>
           </button></GitMenu></div>)}
         </div>}
-        {history?.hasMore && <button className="git-load-more" disabled={loading || more} onClick={() => void loadMore()}>{more ? "Загрузка…" : "Показать ещё 100 коммитов"}</button>}
+        {history?.hasMore && <button className="git-load-more" disabled={loading || more || loaded?.key !== key} onClick={() => void loadMore()}>{more ? "Загрузка…" : "Показать ещё 100 коммитов"}</button>}
         <footer className="git-log-footer">Коммитов: {history?.commits.length ?? 0}{history?.hasMore ? "+" : ""}</footer>
       </div>
       <Splitter label="Ширина сведений о коммите" reverse value={detailsWidth} change={setDetailsWidth} min={230} max={500} />

@@ -28,6 +28,10 @@ import CodeNavigation from "./CodeNavigation";
 import { codeWorkspace, currentLocation, recordNavigation } from "./codeIntelligence";
 import { formatShortcut, ShortcutProvider, useShortcuts } from "./shortcuts";
 import WorkspaceShortcuts from "./WorkspaceShortcuts";
+import { DatabaseSidebar, DatabaseTab, databaseTabId, databaseTarget, useDatabaseProfiles } from "./Database";
+import type { DatabaseTarget } from "./Database";
+
+const busyFeedbackDelay = 700;
 
 function gitRefLabel(reference: string) {
   return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(reference) ? `Без ветки · ${reference.slice(0, 8)}` : reference;
@@ -55,9 +59,33 @@ function WorkspaceApp() {
   const [gitCenter, setGitCenter] = useState<HTMLDivElement | null>(null);
   const [gitReference, setGitReference] = useState<{ workspaceId: string; repository: string; reference: string } | null>(null);
   const [gitRequest, setGitRequest] = useState<GitRequest | null>(null);
+  const [gitOperations, setGitOperations] = useState<{ id: symbol; label: string; workspace: string }[]>([]);
+  const [gitResult, setGitResult] = useState<{ phase: "success" | "error"; message: string; detail: string } | null>(null);
+  useEffect(() => {
+    if (!gitResult) return;
+    const timer = window.setTimeout(() => setGitResult(null), gitResult.phase === "error" ? 8000 : 5000);
+    return () => window.clearTimeout(timer);
+  }, [gitResult]);
+
+  function startGitOperation(workspace: string, label: string) {
+    const id = Symbol();
+    setGitOperations(current => [...current, { id, label, workspace }]);
+    setGitResult(null);
+    return (phase: "running" | "success" | "error", message: string, detail?: string) => {
+      if (phase === "running") {
+        setGitOperations(current => current.map(operation => operation.id === id ? { ...operation, label: message } : operation));
+      } else {
+        setGitOperations(current => current.filter(operation => operation.id !== id));
+        setGitResult({ phase, message, detail: detail ? `${workspace}\n${detail}` : workspace });
+      }
+    };
+  }
+
   const [newWorkspaceProject, setNewWorkspaceProject] = useState<Project | null>(null);
   const [deletingWorkspace, setDeletingWorkspace] = useState<Workspace | null>(null);
   const [data, setData] = useState<Snapshot | null>(null);
+  const database = useDatabaseProfiles(data?.view.projectId ?? undefined, layout.left === "database"
+    || !!data?.view.tabs.some(tab => tab.workspaceId === data.view.workspaceId && databaseTarget(tab.id)));
   const openFiles = useMemo(() => (data?.view.tabs ?? []).flatMap(tab => {
     const path = tab.workspaceId === data?.view.workspaceId ? filePath(tab) : null;
     return path === null ? [] : [path];
@@ -69,6 +97,12 @@ function WorkspaceApp() {
   const snapshotRevision = useRef(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [showBusyStatus, setShowBusyStatus] = useState(false);
+  useEffect(() => {
+    if (!busy) { setShowBusyStatus(false); return; }
+    const timer = window.setTimeout(() => setShowBusyStatus(true), busyFeedbackDelay);
+    return () => window.clearTimeout(timer);
+  }, [busy]);
   const [adding, setAdding] = useState(false);
   const [openAfterAdding, setOpenAfterAdding] = useState(true);
   const [choosingFolder, setChoosingFolder] = useState(false);
@@ -282,7 +316,11 @@ function WorkspaceApp() {
   }, [data?.view, setLayout]);
 
 
-  function tabKind(tab: Tab): "session" | "terminal" | "editor" { return tab.sessionId ? "session" : tab.id.startsWith("terminal:") ? "terminal" : "editor"; }
+  function tabKind(tab: Tab): "session" | "terminal" | "editor" | "database" {
+    if (tab.sessionId) return "session";
+    if (tab.id.startsWith("terminal:")) return "terminal";
+    return databaseTarget(tab.id) ? "database" : "editor";
+  }
 
   const lifecycle = <Lifecycle flushView={async () => {
     await viewSave.current;
@@ -472,6 +510,11 @@ function WorkspaceApp() {
   }
 
   function tabTitle(tab: Tab) {
+    const target = databaseTarget(tab.id);
+    if (target) {
+      const name = database.current?.profiles.find(profile => profile.id === target.profileId)?.name;
+      return target.relation ?? (name ? `SQL · ${name}` : "SQL-консоль");
+    }
     return filePath(tab) ?? (tab.id.startsWith("terminal:") ? terminalTitle(tab.id, data!.terminals?.find(t => `terminal:${t.id}` === tab.id)?.execution?.title) : data!.sessions.find(s => s.id === tab.sessionId)?.title ?? "Обзор");
   }
 
@@ -492,6 +535,17 @@ function WorkspaceApp() {
   function revealWorkspace() {
     setHistoryId(null);
     if (layout.left === "git") setLayout(current => ({ ...current, left: "project" }));
+  }
+
+  async function openDatabase(target: DatabaseTarget) {
+    if (!workspace) return;
+    revealWorkspace();
+    const tab = { id: databaseTabId(workspace.id, target), workspaceId: workspace.id, sessionId: null };
+    await saveView(current => ({
+      ...current,
+      tabs: current.tabs.some(item => item.id === tab.id) ? current.tabs : [...current.tabs, tab],
+      activeTabs: { ...current.activeTabs, [workspace.id]: tab.id },
+    }));
   }
 
   function openProjectSearch(mode: "all" | "text") {
@@ -520,7 +574,7 @@ function WorkspaceApp() {
       ]}>
         <button role="tab" aria-label={tabLabel(tab)} title={tabLabel(tab)} aria-selected={tab.id === selected?.id} tabIndex={tab.id === selected?.id ? 0 : -1} disabled={busy}
           onClick={() => void activateTab(tab)}>
-          {filePath(tab) !== null ? <FileIcon path={filePath(tab)!} /> : <Icon name={tab.sessionId ? "chat" : tabKind(tab) === "terminal" ? "terminal" : "overview"} />}{filePath(tab)?.split("/").at(-1) ?? tabTitle(tab)}{fileErrors[tab.id] ? <span className="ide-file-error" aria-label="Ошибка сохранения файла">!</span> : dirtyFiles[tab.id] && <span className="ide-modified">●</span>}
+          {filePath(tab) !== null ? <FileIcon path={filePath(tab)!} /> : <Icon name={tab.sessionId ? "chat" : tabKind(tab) === "terminal" ? "terminal" : tabKind(tab) === "database" ? "database" : "overview"} />}{filePath(tab)?.split("/").at(-1) ?? tabTitle(tab)}{fileErrors[tab.id] ? <span className="ide-file-error" aria-label="Ошибка сохранения файла">!</span> : dirtyFiles[tab.id] && <span className="ide-modified">●</span>}
           {unseenCompletions.has(tab.id) && <span className="ide-tab-completion" aria-hidden="true" />}
         </button>
         <button className="ide-tab-close" aria-label={"Закрыть вкладку " + tabTitle(tab)} disabled={busy} onClick={() => void closeTab(tab)}><Icon name="close" /></button>
@@ -528,10 +582,14 @@ function WorkspaceApp() {
     </div><NewTabMenu key={workspace?.id} workspace={workspace} disabled={busy} discover={discoverExecutors} openSession={openSession} openTerminal={openTerminal} /></div>;
   }
 
-  return <div className="ide-app ide-live" style={{ "--ide-left": (sidebarWidth ?? view.sidebarWidth) + "px" } as CSSProperties}>
+  const currentGitOperation = gitOperations.at(-1);
+  const statusBranch = layout.left === "git" && gitReference?.repository && gitReference.workspaceId === workspace?.id
+    ? gitReference.reference : workspace?.gitRef ?? "Папка";
+  return <div className="ide-app ide-live" data-busy={busy || undefined}
+    style={{ "--ide-left": (sidebarWidth ?? view.sidebarWidth) + "px", "--ide-busy-feedback-delay": busyFeedbackDelay + "ms" } as CSSProperties}>
     {lifecycle}
     <WorkspaceShortcuts tabs={tabs} activeTab={activeTab} workspace={workspace} busy={busy} title={tabTitle} activate={activateTab} close={closeTab} openTerminal={openTerminal}
-      projects={() => { setProjectsOpen(true); requestAnimationFrame(() => document.getElementById("project-search")?.focus()); }}
+      projects={() => setProjectsOpen(true)}
       files={() => { setLayout(current => ({ ...current, left: current.left === "project" ? null : "project" })); }}
       git={() => { setLayout(current => ({ ...current, left: current.left === "git" ? null : "git" })); }}
       findText={() => openProjectSearch("text")}
@@ -543,7 +601,7 @@ function WorkspaceApp() {
       {workspace?.gitRef && <GitMenu key={workspace.id} icon="chevron" className="ide-branch-menu" label={`Действия ветки ${gitRefLabel(workspace.gitRef)}`} disabled={busy} items={([
         ["changes", "Изменения и коммит", "git"], ["history", "История ветки", "history"],
         ["switch", "Переключить ветку…", "git"], ["create_branch", "Новая ветка…", "plus"],
-        ["fetch", "Получить изменения", "download"], ["pull", "Обновить ветку", "refresh"], ["push", "Отправить коммиты", "send"],
+        ["pull", "Обновить ветку", "refresh"], ["push", "Отправить коммиты", "send"],
       ] as const).map(([action, label, icon]) => ({ label, icon, run: () => {
         setGitRequest({ workspaceId: workspace.id, action }); setLayout(current => ({ ...current, left: "git" }));
       } }))}>
@@ -570,11 +628,13 @@ function WorkspaceApp() {
         <button aria-label="Проект" title={"Проект" + hint("files")} aria-pressed={layout.left === "project"} onClick={() => { setLayout(current => ({ ...current, left: current.left === "project" ? null : "project" })); }}><Icon name="project" /></button>
         <button aria-label="Поиск" title="Поиск по проекту" disabled={!workspace} onClick={() => openProjectSearch("all")}><Icon name="search" /></button>
         <button aria-label="Изменения Git" title={"Git" + hint("git")} aria-pressed={layout.left === "git"} onClick={() => { setLayout(current => ({ ...current, left: current.left === "git" ? null : "git" })); }}><Icon name="git" /></button>
+        <button aria-label="Базы данных" title="Базы данных" aria-pressed={layout.left === "database"}
+          onClick={() => setLayout(current => ({ ...current, left: current.left === "database" ? null : "database" }))}><Icon name="database" /></button>
         <button aria-label="Обзор проектов" title="Обзор проектов" aria-pressed={overviewOpen} onClick={() => setLayout(current => ({ ...current, overviewOpen: !current.overviewOpen }))}><Icon name="activity" /></button>
         <div className="ide-toolbar-spacer" />
         <button aria-label="Открыть настройки" title={"Настройки" + hint("settings")} onClick={() => setSettingsOpen(true)}><Icon name="settings" /></button>
       </nav>
-      <aside className="ide-project-panel" aria-label="Проекты" hidden={!layout.left}>
+      <aside className="ide-project-panel" aria-label={layout.left === "database" ? "Базы данных проекта" : "Проекты"} hidden={!layout.left}>
         <div className="ide-sidebar-scroll" hidden={layout.left !== "project"}>
           <button className="ide-current-project" aria-label="Выбрать проект" onClick={() => setProjectsOpen(true)}><Icon name="project" /><span><strong>{project?.name ?? workspaceGroup?.name ?? "Выберите проект"}</strong><small>{projectWorkspaces.length} {({ one: "пространство", few: "пространства", many: "пространств", other: "пространства" } as Record<string, string>)[new Intl.PluralRules("ru").select(projectWorkspaces.length)]}</small></span><Icon name="chevron" /></button>
           {workspace && <FileBrowser key={workspace.id} workspaceId={workspace.id} projectId={workspace.projectId ?? workspace.id} gitRef={workspace.gitRef} open={openFile} embedded
@@ -586,8 +646,12 @@ function WorkspaceApp() {
           if (!repository) setData(current => current ? { ...current, workspaces: current.workspaces.map(item => item.id === workspace.id ? { ...item, gitRef: reference } : item) } : current);
         }} beforeOperation={async () => {
           for (const tab of view.tabs.filter(tab => tab.workspaceId === workspace.id && filePath(tab) !== null)) await flushFile(tab.id);
-        }} request={gitRequest?.workspaceId === workspace.id ? gitRequest : null} requestHandled={() => setGitRequest(null)} embedded active={layout.left === "git"} /> : <p>Выберите рабочее пространство.</p>}</div>
-        <div className="ide-sidebar-footer" hidden={layout.left === "git"}><button onClick={() => setProjectsOpen(true)}><Icon name="project" />Все проекты</button><button className="ide-icon-button" aria-label="Добавить" title="Добавить проект" onClick={() => { setError(""); setAdding(true); }}><Icon name="plus" /></button></div>
+        }} startOperation={label => startGitOperation(workspace.name, label)} request={gitRequest?.workspaceId === workspace.id ? gitRequest : null} requestHandled={() => setGitRequest(null)} embedded active={layout.left === "git"} /> : <p>Выберите рабочее пространство.</p>}</div>
+        <div className="ide-sidebar-scroll" hidden={layout.left !== "database"}>{project && workspace ?
+          <DatabaseSidebar key={project.id} projectId={project.id} projectName={project.name} profiles={database.current?.profiles} error={database.current?.error}
+            refresh={database.refresh} open={target => void openDatabase(target)} /> :
+          <p>Выберите проект и рабочее пространство.</p>}</div>
+        <div className="ide-sidebar-footer" hidden={layout.left !== "project"}><button onClick={() => setProjectsOpen(true)}><Icon name="project" />Все проекты</button><button className="ide-icon-button" aria-label="Добавить" title="Добавить проект" onClick={() => { setError(""); setAdding(true); }}><Icon name="plus" /></button></div>
       </aside>
       {!!layout.left && <Splitter label="Ширина проекта" value={sidebarWidth ?? view.sidebarWidth} change={setSidebarWidth} finish={size => { void saveView(current => ({ ...current, sidebarWidth: size })).then(() => setSidebarWidth(null)); }} min={180} max={420} />}
       <main className="ide-center">
@@ -598,6 +662,16 @@ function WorkspaceApp() {
         <div className="ide-editor-body" hidden={layout.left === "git"}>
           {view.tabs.filter(tab => filePath(tab) !== null).map(tab => <FilePanel key={tab.id} tab={tab} location={fileLocations[tab.id]} dirty={fileDirty} problem={fileProblem} focused={layout.left !== "git" && tab.id === activeTab?.id} active={layout.left !== "git" && !historySession && tab.workspaceId === workspace?.id && tab.id === contentTab?.id}
             addToChat={workspace && !workspace.archived && !workspace.deleted && workspace.operationState === "ready" ? addCodeToChat : undefined} />)}
+          {view.tabs.map(tab => {
+            const target = databaseTarget(tab.id);
+            if (!target) return null;
+            const projectId = data.workspaces.find(item => item.id === tab.workspaceId)?.projectId;
+            if (!projectId) return null;
+            const profiles = database.projects[projectId];
+            return <DatabaseTab key={tab.id} id={tab.id} projectId={projectId} target={target} loaded={!!profiles} error={profiles?.error}
+              profile={profiles?.profiles.find(profile => profile.id === target.profileId)}
+              active={layout.left !== "git" && !historySession && tab.id === contentTab?.id} />;
+          })}
           {!historySession && (!contentTab || (tabKind(contentTab) === "editor" && filePath(contentTab) === null)) && <section className="ide-overview" role="tabpanel">
             <span className="ide-welcome-icon"><Icon name="chat" /></span><h2>{workspace ? contentTab ? "Обзор пространства" : "Выберите вкладку" : "Выберите проект"}</h2>
             <p className="muted">{workspace ? "Задайте вопрос по проекту или откройте файл слева." : "Откройте папку проекта, чтобы начать работу."}</p>
@@ -628,12 +702,25 @@ function WorkspaceApp() {
         </div>
       </main>
       {overviewOpen && <ProjectOverview data={data} busy={busy} selectProject={selectProject} selectWorkspace={selectWorkspace}
-        removeEntry={deleteOverviewEntry} unseenCompletions={unseenCompletions}
+        removeWorkspace={setDeletingWorkspace} removeEntry={deleteOverviewEntry} unseenCompletions={unseenCompletions}
         openTerminal={terminal => { const target = data.workspaces.find(workspace => workspace.id === terminal.workspaceId); if (target) void openTerminal(terminal.id, target, true); }}
         openSession={session => { void openSession(session, true); }} add={() => { setError(""); setAdding(true); }} />}
     </div>
-    <footer className="ide-status">{overviewOpen && <span>Все активные проекты</span>}<span role="status" className="ide-status-notice">{busy ? "Сохранение состояния…" : error ? "Не сохранено" : ""}</span><div className="ide-toolbar-spacer" /><Icon name="git" /><span>{layout.left === "git" && gitReference?.repository && gitReference.workspaceId === workspace?.id ? gitReference.reference : workspace?.gitRef ?? "Папка"}</span><button aria-label="История разговоров" title="История разговоров" onClick={() => setHistoryOpen(true)}><Icon name="chat" />История разговоров</button></footer>
-    {projectsOpen && <IdeDialog title="Все проекты" className="ide-projects-dialog" close={() => setProjectsOpen(false)}><Projects data={data} busy={busy} selectProject={selectProject} selectWorkspace={selectWorkspace}
+    <footer className="ide-status">
+      {overviewOpen && <span>Все активные проекты</span>}
+      <span role="status" className="ide-status-notice">{error ? "Не сохранено" : busy && showBusyStatus ? "Сохранение состояния…" : ""}</span>
+      <div className="ide-toolbar-spacer ide-git-status" aria-live="polite" aria-atomic="true">
+        {currentGitOperation && <span className="ide-git-progress" title={`${currentGitOperation.workspace} · ${currentGitOperation.label}`}>
+          <span>{currentGitOperation.label}…</span><span className="ide-git-progress-bar" aria-hidden="true" />
+        </span>}
+        {gitResult && <div className="ide-git-notification" data-phase={gitResult.phase} title={gitResult.detail}>
+          <Icon name={gitResult.phase === "error" ? "info" : "check"} /><span>{gitResult.message}</span>
+        </div>}
+      </div>
+      <Icon name="git" /><span className="ide-status-branch" title={statusBranch}>{statusBranch}</span>
+      <button aria-label="История разговоров" title="История разговоров" onClick={() => setHistoryOpen(true)}><Icon name="chat" />История разговоров</button>
+    </footer>
+    {projectsOpen && <IdeDialog title="Все проекты" className="ide-projects-dialog" initialFocus="#project-search" close={() => setProjectsOpen(false)}><Projects data={data} busy={busy} selectProject={selectProject} selectWorkspace={selectWorkspace}
       add={() => { setProjectsOpen(false); setError(""); setAdding(true); }} openGroup={openGroupFolder}
       remove={setDeletingWorkspace}
       create={p => { setProjectsOpen(false); setNewWorkspaceProject(p); }} /></IdeDialog>}
@@ -656,10 +743,12 @@ function WorkspaceApp() {
       </form>
     </IdeDialog>}
     {settingsOpen && <AppearanceSettings workspace={workspace} session={session} close={() => setSettingsOpen(false)} />}
-    {newWorkspaceProject && <NewWorkspace project={newWorkspaceProject} close={() => setNewWorkspaceProject(null)} refresh={async created => {
-      setData(await invoke<Snapshot>("snapshot"));
-      if (created) await selectWorkspace(created);
-    }} />}
+    {newWorkspaceProject && <NewWorkspace project={newWorkspaceProject}
+      initialSourceRef={workspace?.projectId === newWorkspaceProject.id ? workspace.gitRef : null}
+      close={() => setNewWorkspaceProject(null)} refresh={async created => {
+        setData(await invoke<Snapshot>("snapshot"));
+        if (created) await selectWorkspace(created);
+      }} />}
     {deletingWorkspace && <DeleteWorkspace workspace={deletingWorkspace} close={() => setDeletingWorkspace(null)}
       inspect={async () => {
         await viewSave.current;

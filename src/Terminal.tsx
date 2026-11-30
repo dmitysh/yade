@@ -4,6 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { appearanceZoom, monoFonts, useAppearance } from "./appearance";
+import { listenForPathPaste, shellPaths } from "./clipboardPaths";
 import type { TerminalInfo } from "./types";
 import { openFileLink, resolveFileLink, type FileLinks } from "./fileLinks";
 import { terminalFileLinks } from "./terminalLinks";
@@ -51,6 +52,8 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
   const openOutputFile = useCallback<NonNullable<FileLinks["openFile"]>>(async (...args) => { await links.current.openFile?.(...args); }, []);
   const exited = useRef(onExit);
   exited.current = onExit;
+  const inputLocked = starting && info?.state !== "running";
+  const screenHidden = enhanced && !running && !starting;
   useImperativeHandle(ref, () => ({ pasteToChat(code) {
     const current = view.current;
     if (!current) throw new Error("Терминальный чат недоступен.");
@@ -64,6 +67,7 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(container);
+    const stopPathPaste = listenForPathPaste(container, paths => terminal.paste(shellPaths(paths)));
     container.querySelector("textarea")?.setAttribute("aria-label", "Ввод терминала");
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -165,7 +169,7 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
       const mode = terminal.modes.mouseTrackingMode;
       const application = (mode !== "none" && mode !== "x10") || terminal.buffer.active.type === "alternate";
       applicationWheel = application ? event : undefined;
-      const sensitivity = application || executorActive ? 8 : 1;
+      const sensitivity = application || executorActive ? 4 : 1;
       terminal.options.scrollSensitivity = application && event.deltaMode === WheelEvent.DOM_DELTA_PIXEL
         && Math.abs(event.deltaY) < 50 ? sensitivity / 0.3 : sensitivity;
     };
@@ -226,7 +230,7 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
         latestInfo = frame.info;
         const state = frame.info.execution?.state;
         executorActive = state === "ready" || state === "running" || state === "waiting";
-        if (container.hasAttribute("inert") && !frame.info.shellToken) setStarting(false);
+        if (!frame.info.shellToken) setStarting(false);
         setInfo(current => current && current.state === frame.info.state && current.error === frame.info.error
           && current.execution?.title === frame.info.execution?.title ? current : frame.info);
         for (const part of stream.push(frame.data, frame.info.shellToken)) {
@@ -262,7 +266,7 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
           }
         }
         // Сигнал мог быть прочитан до повторного открытия панели.
-        if (container.hasAttribute("inert") && frame.shellStarted && !waiting) setStarting(false);
+        if (frame.shellStarted && !waiting) setStarting(false);
         if (frame.outputDone && frame.info.state !== "running") {
           const tail = stream.finish();
           if (tail.length) await write(tail);
@@ -280,6 +284,7 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
       disposed = true;
       clearTimeout(timer);
       observer.disconnect();
+      stopPathPaste();
       container.removeEventListener("wheel", wheel, true);
       view.current = null;
       linkProvider.dispose(); dataListener.dispose(); resizeListener.dispose(); terminal.dispose();
@@ -314,8 +319,8 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
   }, [appearance.terminalFont, screenFontSize, active, workspaceId, id]);
 
   useEffect(() => {
-    if (active && focused && !starting && !ready) view.current?.terminal.focus();
-  }, [active, focused, starting, ready]);
+    if (active && focused && !inputLocked && !ready) view.current?.terminal.focus();
+  }, [active, focused, inputLocked, ready]);
 
   useEffect(() => { if (active && followBottom.current && output.current) output.current.scrollTop = output.current.scrollHeight; }, [blocks, active]);
 
@@ -333,7 +338,7 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
       {close && <button className="ide-icon-button" title="Скрыть панель" aria-label="Скрыть панель" onClick={close}><Icon name="close" /></button>}
     </div>
     {starting && !error && !info?.error && (!info || info.state === "running") && <p role="status" className="terminal-starting ide-dim">Терминал запускается…</p>}
-    {enhanced && <div ref={output} className="terminal-blocks" onScroll={event => {
+    {enhanced && !starting && <div ref={output} className="terminal-blocks" onScroll={event => {
       const element = event.currentTarget;
       if (element.clientHeight) followBottom.current = element.scrollHeight - element.clientHeight - element.scrollTop <= 1;
     }} style={{ fontFamily: monoFonts[appearance.terminalFont].family, fontSize }}>
@@ -348,7 +353,7 @@ export function TerminalPanel({ ref, workspaceId, id, active, focused = active, 
       </details>)}
     </div>}
     {runningCommand && <div className="terminal-running-command"><TerminalPrompt cwd={context.cwd} home={context.home} branch={context.branch} /><TerminalCommand command={runningCommand} /></div>}
-    <div ref={element} inert={starting} className={`terminal-screen ${enhanced && !running ? "terminal-idle-screen" : ""}`} aria-hidden={enhanced && !running} />
+    <div ref={element} inert={inputLocked} className={`terminal-screen ${screenHidden ? "terminal-idle-screen" : ""}`} aria-hidden={screenHidden} />
     {enhanced && <div hidden={!ready}><TerminalInput workspaceId={workspaceId} id={id} {...context} active={active && focused && ready}
       restore={restore} report={report} searchHistory={draft => searchHistory.current(draft)} interrupt={command => cancel.current(command)} submit={async command => {
         setError(""); setReady(false); setRunning(true);

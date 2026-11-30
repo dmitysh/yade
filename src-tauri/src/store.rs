@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/006_language_files.sql"),
     include_str!("../migrations/007_project_activity.sql"),
     include_str!("../migrations/008_session_activity.sql"),
+    include_str!("../migrations/009_postgresql_profiles.sql"),
 ];
 
 pub fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<()> {
